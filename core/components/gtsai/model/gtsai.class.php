@@ -1561,6 +1561,17 @@ class gtsAI
         exit();
     }
 
+    /** Кэш списка зависит от параметров запроса к провайдеру. */
+    protected function modelsCacheKey()
+    {
+        $connection = [
+            $this->conn['protocol'],
+            $this->conn['base_url'],
+            $this->conn['api_key'],
+        ];
+        return 'models_' . (int)$this->conn['id'] . '_' . hash('sha256', serialize($connection));
+    }
+
     /**
      * Список моделей подключения.
      *
@@ -1572,7 +1583,7 @@ class gtsAI
         $resp = $this->loadSetting(isset($request['setting']) ? $request['setting'] : '');
         if (!$resp['success']) return $resp;
 
-        $key   = 'models_' . (int)$this->conn['id'];
+        $key   = $this->modelsCacheKey();
         $cache = $this->modx->cacheManager->get($key, ['cache_prefix' => 'gtsai/']);
         if (!empty($request['refresh'])) $cache = null;
 
@@ -1622,13 +1633,14 @@ class gtsAI
         $want = isset($request['model']) ? trim((string)$request['model']) : '';
         if ($want === '' || $want === $this->conn['model']) return;
 
-        $cache = $this->modx->cacheManager->get('models_' . (int)$this->conn['id'], ['cache_prefix' => 'gtsai/']);
+        $key = $this->modelsCacheKey();
+        $cache = $this->modx->cacheManager->get($key, ['cache_prefix' => 'gtsai/']);
         if (!is_array($cache)) {
             $provider = gtsAIProvider::factory($this->conn);
             $list = $provider ? $provider->models() : ['success' => false];
             if (empty($list['success'])) return;
             $cache = $list['models'];
-            $this->modx->cacheManager->set('models_' . (int)$this->conn['id'], $cache, 3600, ['cache_prefix' => 'gtsai/']);
+            $this->modx->cacheManager->set($key, $cache, 3600, ['cache_prefix' => 'gtsai/']);
         }
 
         foreach ($cache as $m) {
