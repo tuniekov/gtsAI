@@ -63,6 +63,9 @@ class gtsAI
      */
     protected $longFiles = [];
 
+    /** @var array книги Excel, приложенные в этом разговоре: путь => имя (см. fileBlocks) */
+    protected $attachedSheets = [];
+
     /** Сколько байт текста отдаёт один вызов read_attachment: с запасом под потолок capResult (40 000). */
     const ATTACH_CHUNK_BYTES = 30000;
 
@@ -444,7 +447,8 @@ class gtsAI
     {
         // Дочитать своё вложение можно и в чате без данных системы: это не
         // доступ к базе, а продолжение файла, который человек сам прислал.
-        if (empty($this->setting['allow_gtsapi'])) return $this->attachToolDefs();
+        // То же для приложенных таблиц: sheet_* в таком чате видят только их.
+        if (empty($this->setting['allow_gtsapi'])) return array_merge($this->attachToolDefs(), $this->sheetToolDefs());
 
         // ⚠️ array_merge, а НЕ «+»: у обоих списков числовые ключи с нуля, и
         // оператор + оставил бы левый элемент, молча выбросив инструмент записи.
@@ -2057,19 +2061,29 @@ class gtsAI
             $reader->setReadDataOnly(true);
             $book = $reader->load($file);
 
-            $out = [];
+            // Строки копим с пометкой, какого они листа и какой строки Excel:
+            // при обрезке по объёму так известно, где именно оборвалось, и
+            // пометка даёт модели точное место, откуда дочитывать.
+            $lines  = [];
+            $sheets = [];
             foreach ($book->getWorksheetIterator() as $sheet) {
                 $rows = $this->sheetRows($sheet, $maxRows);
                 if (!$rows['clean']) continue;
+                $title = $sheet->getTitle();
+                $sheets[$title] = ['total' => $rows['total'], 'shown' => 0, 'last' => 0];
 
-                $out[] = 'Лист «' . $sheet->getTitle() . '», значимых строк: ' . $rows['total']
-                    . ($rows['total'] > $maxRows ? ' (показаны первые ' . $maxRows . ')' : '');
-                foreach ($rows['clean'] as $row) {
-                    $out[] = implode("\t", array_map(function ($v) {
-                        return str_replace(["\t", "\n", "\r"], ' ', (string)$v);
-                    }, $row));
+                $lines[] = ['t' => 'Лист «' . $title . '», значимых строк: ' . $rows['total']
+                    . ($rows['total'] > $maxRows ? ' (показаны первые ' . $maxRows . ')' : '')];
+                foreach ($rows['clean'] as $i => $row) {
+                    $lines[] = [
+                        't'     => implode("\t", array_map(function ($v) {
+                            return str_replace(["\t", "\n", "\r"], ' ', (string)$v);
+                        }, $row)),
+                        'sheet' => $title,
+                        'row'   => $rows['index'][$i],
+                    ];
                 }
-                $out[] = '';
+                $lines[] = ['t' => ''];
             }
         } catch (\Throwable $e) {
             if ($memoryWas !== false) @ini_set('memory_limit', $memoryWas);
@@ -2077,11 +2091,52 @@ class gtsAI
         }
         if ($memoryWas !== false) @ini_set('memory_limit', $memoryWas);
 
-        $text = implode("\n", $out);
-        if (strlen($text) > $maxChars) {
-            $text = substr($text, 0, $maxChars) . "\n…обрезано: таблица слишком большая.";
+        // ⚠️ Режем по целым строкам, а не substr по байтам: тот рвал букву
+        // посередине, и в запрос уходил битый UTF-8.
+        $out = [];
+        $used = 0;
+        $cutBySize = false;
+        foreach ($lines as $line) {
+            $len = strlen($line['t']) + 1;
+            if ($used + $len > $maxChars) { $cutBySize = true; break; }
+            $out[] = $line['t'];
+            $used += $len;
+            if (isset($line['sheet'])) {
+                $sheets[$line['sheet']]['shown']++;
+                $sheets[$line['sheet']]['last'] = $line['row'];
+            }
         }
+        $text = implode("\n", $out);
+        if ($cutBySize) $text .= "\n…обрезано: таблица слишком большая.";
+
+        $note = $this->sheetReadNote($name, $sheets);
+        if ($note !== '') $text .= "\n\n" . $note;
         return $text !== '' ? $text : 'Таблица «' . $name . '» пустая.';
+    }
+
+    /**
+     * Как дочитать таблицу, которая пришла не целиком: по каждому неполному
+     * листу - сколько показано и с какой строки Excel продолжать.
+     *
+     * Без этого модель видела «показаны первые 300» и отвечала по ним, хотя
+     * sheet_read у неё был: про инструмент она узнавала только из списка
+     * инструментов и связи не делала.
+     */
+    protected function sheetReadNote($name, array $sheets)
+    {
+        $lines = [];
+        foreach ($sheets as $title => $s) {
+            if ($s['shown'] >= $s['total']) continue;
+            $lines[] = '- лист «' . $title . '»: показано строк ' . $s['shown'] . ' из ' . $s['total']
+                . ($s['last'] ? ', последняя показанная — строка ' . $s['last'] . ' Excel' : ', не показан вовсе')
+                . '. Дальше: sheet_read с file="' . $name . '", sheet="' . $title . '", from_row=' . ($s['last'] + 1)
+                . ', rows до 200.';
+        }
+        if (!$lines) return '';
+        return 'КАК ДОЧИТАТЬ ТАБЛИЦУ «' . $name . '»: здесь она не целиком.' . "\n" . implode("\n", $lines) . "\n"
+            . '- Ищешь конкретные позиции — sheet_find с queries пачкой, а не чтение подряд. Сначала можно sheet_list: листы, строки, колонки.' . "\n"
+            . '- Если ответ зависит от непоказанных строк, сначала дочитай их, а не отвечай по видимой части. '
+            . 'Не говори пользователю, что таблица пришла не целиком, пока не попробовал дочитать.';
     }
 
     /**
@@ -2100,6 +2155,7 @@ class gtsAI
     protected function sheetRows($sheet, $maxRows)
     {
         $clean = [];
+        $index = [];
         $total = 0;
 
         foreach ($sheet->getRowIterator() as $row) {
@@ -2134,9 +2190,12 @@ class gtsAI
             $line = array_fill(0, max(array_keys($cells)) + 1, '');
             foreach ($cells as $i => $v) $line[$i] = $v;
             $clean[] = $line;
+            // Номер строки Excel: пустые пропущены, поэтому порядковый номер
+            // в $clean с ним не совпадает, а sheet_read читает по номеру Excel.
+            $index[] = $row->getRowIndex();
         }
 
-        return ['clean' => $clean, 'total' => $total];
+        return ['clean' => $clean, 'total' => $total, 'index' => $index];
     }
 
     /**
@@ -2287,6 +2346,10 @@ class gtsAI
 
             // Таблицу модель не прочитает двоичной — отдаём разобранным текстом.
             if ($this->isSheet($name, $mime)) {
+                // Книгу отмечаем для sheet_*: так она доступна инструментам и
+                // в чате без истории, и до того, как файл привязан к чату.
+                $this->attachedSheets[$full] = $name;
+                $this->sheets = null;
                 $blocks[] = [
                     'type' => 'text',
                     'text' => 'Файл «' . $name . '» (таблица):' . "\n" . $this->sheetToText($full, $name),
@@ -2835,11 +2898,21 @@ class gtsAI
         if ($this->sheets !== null) return $this->sheets;
 
         $out = [];
-        foreach ($this->extraPrompts() as $extra) {
-            $file = isset($extra['file']) ? (string)$extra['file'] : '';
-            if ($file !== '' && is_file($file) && $this->isSheet($file)) {
-                $out[] = ['name' => (string)$extra['name'], 'path' => $file];
+        // Книги-правила - часть данных системы, без allow_gtsapi их нет. Свои
+        // вложения человек прислал сам - их читаем в любом чате.
+        if (!empty($this->setting['allow_gtsapi'])) {
+            foreach ($this->extraPrompts() as $extra) {
+                $file = isset($extra['file']) ? (string)$extra['file'] : '';
+                if ($file !== '' && is_file($file) && $this->isSheet($file)) {
+                    $out[] = ['name' => (string)$extra['name'], 'path' => $file];
+                }
             }
+        }
+
+        // Приложенные в этом запросе и в истории (fileBlocks) - в том числе
+        // когда чат не сохраняется и привязки к нему нет.
+        foreach ($this->attachedSheets as $full => $name) {
+            if (is_file($full)) $out[] = ['name' => $name, 'path' => $full];
         }
 
         // Файлы этого разговора: заявка, прайс - всё, что прислал пользователь.
@@ -2852,7 +2925,7 @@ class gtsAI
                 $name = (string)$row->get('name');
                 if (!$this->isSheet($name, (string)$row->get('mime'))) continue;
                 $full = $this->filesPath() . $row->get('path');
-                if (!is_file($full)) continue;
+                if (!is_file($full) || isset($this->attachedSheets[$full])) continue;
                 $out[] = ['name' => $name, 'path' => $full];
             }
         }

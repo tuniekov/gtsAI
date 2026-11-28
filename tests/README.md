@@ -11,6 +11,7 @@ PHP на деве: `V:/OSPanel/modules/PHP-7.4/PHP/php.exe`. Скрипты, к�
 |---|---|---|
 | `openai_convert.php` | адаптер OpenAI: история Anthropic (`tool_use` / `tool_result` / `image`) → `tool_calls` / `role: tool` / `image_url`; без базы и сети | `php tests/php/openai_convert.php` |
 | `chat_files_rename.php` | текстовый файл больше старых 60 000 символов приходит целиком (предел — `gtsai_file_max_chars`, при обрезке «показано N из M»); файл без текста уходит модели без пустого текстового блока, заголовок чата — имя файла, в истории `file_names`; `/gtsai/rename`: свой чат, пустое имя, чужой чат у не-админа; `read_attachment`: инструкция в пометке, инструмент только при обрезке и без `allow_gtsapi`, хвост дочитывается кусками без пропусков (через `capResult`), `find`, отказ на чужой id. В транзакции с откатом | `php tests/php/chat_files_rename.php` |
+| `sheet_attach.php` | приложенная таблица не влезла: в пометке по листу «показано K из N», `from_row` = следующая строка Excel (с пустыми строками), не показанный лист — `from_row=1`; обрезка по объёму целыми строками без битого UTF-8; `sheet_*` без `allow_gtsapi` и без чата; `sheet_read` с `from_row` из пометки отдаёт следующую позицию. Книгу собирает PHPExcel, в транзакции | `php tests/php/sheet_attach.php` |
 
 ## Браузер (`tests/e2e/`)
 
@@ -20,3 +21,4 @@ Playwright — из `Extras/GtsApiTests`, логин `ai` — из `Extras/.clau
 |---|---|---|
 | `chat_list.mjs` | список чатов выпадашкой, «Новый чат»; файл без текста — модель называет кодовое слово из файла (**один настоящий запрос к модели**); переименование из списка, имя после перезагрузки, 📎 в открытом заново чате; фон списка в тёмной схеме. Снимки `list-light.png` / `list-dark.png` — во второй аргумент. Создаёт чат «Проверка ПЕЛИКАН…» у `ai` — после прогона скрыть (`deleted = 1`) | `node tests/e2e/chat_list.mjs http://modx.local <папка снимков>` |
 | `chat_long_file.mjs` | модель сама дочитывает обрезанный файл: слово в хвосте за пределом, в ответе — оно и вызов `read_attachment`. На время прогона `gtsai_file_max_chars = 2000` (PHP на том же деве), потом прежнее; свой чат скрывает. **Настоящий запрос к модели** | `node tests/e2e/chat_long_file.mjs http://modx.local` |
+| `chat_long_sheet.mjs` | модель дочитывает приложенный xlsx: 420 позиций со случайными количествами, спрашиваем про 387-ю (за первыми 300) — в ответе верное число и вызов `sheet_read` / `sheet_find`. Книгу собирает PHPExcel на деве; свой чат скрывает. **Настоящий запрос к модели** | `node tests/e2e/chat_long_sheet.mjs http://modx.local` |
