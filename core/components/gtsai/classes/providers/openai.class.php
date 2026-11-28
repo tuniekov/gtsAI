@@ -30,7 +30,7 @@ class gtsAIProviderOpenAI extends gtsAIProvider
 
     public function body(array $req, $stream = false)
     {
-        $messages = $req['messages'];
+        $messages = $this->convertMessages($req['messages']);
         if (!empty($req['system'])) {
             array_unshift($messages, ['role' => 'system', 'content' => $req['system']]);
         }
@@ -58,6 +58,61 @@ class gtsAIProviderOpenAI extends gtsAIProvider
             $body['stream_options'] = ['include_usage' => true];
         }
         return $body;
+    }
+
+    protected function convertMessages(array $messages)
+    {
+        $converted = [];
+        foreach ($messages as $message) {
+            if (!is_array($message['content'])) {
+                $converted[] = $message;
+                continue;
+            }
+
+            $parts = [];
+            $calls = [];
+            foreach ($message['content'] as $block) {
+                switch ($block['type']) {
+                    case 'tool_use':
+                        $calls[] = [
+                            'id' => $block['id'],
+                            'type' => 'function',
+                            'function' => [
+                                'name' => $block['name'],
+                                'arguments' => json_encode((object)$block['input'], JSON_UNESCAPED_UNICODE),
+                            ],
+                        ];
+                        break;
+                    case 'tool_result':
+                        $converted[] = [
+                            'role' => 'tool',
+                            'tool_call_id' => $block['tool_use_id'],
+                            'content' => $block['content'],
+                        ];
+                        break;
+                    case 'text':
+                        $parts[] = $block;
+                        break;
+                    case 'image':
+                        $source = $block['source'];
+                        $parts[] = [
+                            'type' => 'image_url',
+                            'image_url' => ['url' => 'data:' . $source['media_type'] . ';base64,' . $source['data']],
+                        ];
+                        break;
+                }
+            }
+            if ($parts || $calls) {
+                $content = $parts;
+                if (!$parts || !in_array('image_url', array_column($parts, 'type'), true)) {
+                    $content = implode("\n", array_column($parts, 'text'));
+                }
+                $out = ['role' => $message['role'], 'content' => $content];
+                if ($calls) $out['tool_calls'] = $calls;
+                $converted[] = $out;
+            }
+        }
+        return $converted;
     }
 
     protected function mapEvent($event, array $data)
@@ -98,6 +153,7 @@ class gtsAIProviderOpenAI extends gtsAIProvider
                     'id'    => $t['id'],
                     'name'  => $t['name'],
                     'input' => is_array($input) ? $input : [],
+                    'broken' => !is_array($input),
                 ];
             }
             $this->tools = [];

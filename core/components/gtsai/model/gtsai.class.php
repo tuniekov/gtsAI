@@ -406,15 +406,11 @@ class gtsAI
      * Инструменты, а не свободный SQL: через них ИИ ходит тем же CRUD-путём,
      * что менеджер мышкой, значит права, триггеры и лог работают сами.
      *
-     * ⚠️ Цикл инструментов пока только для протокола anthropic: блоки
-     * tool_use/tool_result описаны в его формате, у OpenAI форма другая
-     * (tool_calls / role: tool). На openai-подключении инструменты не даём —
-     * лучше без данных, чем сломанный запрос.
+     * Адаптер провайдера переводит историю вызовов в формат своего API.
      */
     protected function toolDefs()
     {
         if (empty($this->setting['allow_gtsapi'])) return [];
-        if (strtolower($this->conn['protocol']) !== 'anthropic') return [];
 
         // ⚠️ array_merge, а НЕ «+»: у обоих списков числовые ключи с нуля, и
         // оператор + оставил бы левый элемент, молча выбросив инструмент записи.
@@ -1424,6 +1420,7 @@ class gtsAI
         $deadline = $started + max(10, (int)$this->setting['max_seconds']);
         $maxIter  = max(1, (int)$this->setting['max_iterations']);
         $toolDefs = $this->toolDefs();
+        $toolNames = array_column($toolDefs, 'name');
         // Область работы задаёт сервер из GET страницы, модель её не заполняет.
         $scope    = $this->scopeFromRequest($request);
 
@@ -1496,10 +1493,13 @@ class gtsAI
                 $usedTools[] = $call['name'];
                 $this->sse('tool', ['name' => $call['name'], 'input' => $call['input']]);
 
-                $result = !empty($call['broken'])
-                    ? ['error' => 'Аргументы вызова оборвались: ответ упёрся в предел длины. '
-                        . 'Повтори вызов с более коротким содержимым (например, разбей файл на части).']
-                    : $this->runTool($call['name'], (array)$call['input'], $scope);
+                if (!in_array($call['name'], $toolNames, true)) {
+                    $result = ['error' => 'Инструмент недоступен в этом чате.'];
+                } elseif (!empty($call['broken'])) {
+                    $result = ['error' => 'Некорректные аргументы вызова. Повтори вызов с полным JSON.'];
+                } else {
+                    $result = $this->runTool($call['name'], (array)$call['input'], $scope);
+                }
                 $result = $this->capResult($result);
                 $results[] = [
                     'type'        => 'tool_result',
@@ -1530,11 +1530,13 @@ class gtsAI
         // ответа посреди вызова - текста она написать не успела, а вызов не
         // доехал. Объясняем это прямо в чате, а не оставляем пустой пузырь.
         if (trim($answerAll) === '' && !$failed) {
-            $note = $stop === 'max_tokens'
+            $note = $stop === 'length'
+                ? '_Ответ оборвался на лимите модели или контекста. Сократите историю запроса или разбейте задачу на части._'
+                : ($stop === 'max_tokens'
                 ? '_Ответ оборвался: модель упёрлась в предел длины одного ответа ('
                     . $maxTokens . ' токенов). Попросите её работать по шагам или поднимите '
                     . '«Макс. токенов в ответе» в настройке чата._'
-                : '_Модель не прислала ответ' . ($stop !== '' ? ' (остановка: ' . $stop . ')' : '') . '. Повторите запрос._';
+                : '_Модель не прислала ответ' . ($stop !== '' ? ' (остановка: ' . $stop . ')' : '') . '. Повторите запрос._');
             $this->sse('delta', ['text' => $note]);
             $answerAll .= $note;
             if ($failed === '') $failed = 'пустой ответ, остановка: ' . ($stop !== '' ? $stop : 'неизвестно');
@@ -2112,14 +2114,12 @@ class gtsAI
      * Изображения и PDF уходят как есть: Claude читает их нативно, OCR и
      * прочие прослойки не нужны.
      *
-     * ⚠️ Только для протокола anthropic: у OpenAI картинка передаётся иначе
-     * (image_url), и слать ей анропиковские блоки — сломанный запрос.
+     * Адаптер OpenAI переводит изображения в image_url. PDF для этого
+     * протокола пока требует предварительного извлечения текста.
      */
     protected function fileBlocks(array $ids, $onlyOwn = true)
     {
         if (!$ids) return [];
-        if (strtolower($this->conn['protocol']) !== 'anthropic') return [];
-
         $blocks = [];
         foreach ($ids as $id) {
             $obj = $this->modx->getObject('gtsAIFile', (int)$id);
@@ -2143,8 +2143,6 @@ class gtsAI
                 continue;
             }
 
-            $data = base64_encode(file_get_contents($full));
-
             // Текст и markdown уходят моделью как текст - читать их нечем,
             // кроме как прочитать.
             if (in_array(strtolower(pathinfo($name, PATHINFO_EXTENSION)), $this->textExtensions(), true)) {
@@ -2155,6 +2153,15 @@ class gtsAI
                 continue;
             }
 
+            if ($mime === 'application/pdf' && strtolower($this->conn['protocol']) === 'openai') {
+                $blocks[] = [
+                    'type' => 'text',
+                    'text' => 'Содержимое PDF «' . $name . '» недоступно через это подключение.',
+                ];
+                continue;
+            }
+
+            $data = base64_encode(file_get_contents($full));
             if ($mime === 'application/pdf') {
                 $blocks[] = [
                     'type'   => 'document',
@@ -2308,7 +2315,7 @@ class gtsAI
         // правило к делу. Иначе весь свод ехал бы в каждом запросе: это и
         // деньги, и размытое внимание - правило про импорт заявок мешает,
         // когда спрашивают про цену.
-        $extras = $this->extraPrompts();
+        $extras = !empty($this->setting['allow_gtsapi']) ? $this->extraPrompts() : [];
         if ($extras) {
             $prompt .= "\n\nДОПОЛНИТЕЛЬНЫЕ ПРАВИЛА (подгружай инструментом read_prompt по имени,"
                 . " когда правило относится к задаче; содержание по названию не угадывай):";
