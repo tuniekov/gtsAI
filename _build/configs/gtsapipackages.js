@@ -6,12 +6,22 @@ export default {
             gtsAIConn: {
                 table: 'gtsAIConn',
                 class: 'gtsAIConn',
-                version: 1,
+                version: 2,   // 2 — кнопка «Обновить список моделей» в строке
                 authenticated: true,
                 groups: 'Administrator',
                 active: true,
                 properties: {
-                    actions: { read: {}, create: {}, update: {}, delete: {} },
+                    actions: {
+                        read: {}, create: {}, update: {}, delete: {},
+                        // Список моделей чат держит в кэше час. Кнопка перечитывает
+                        // его у провайдера сразу - например, когда вышла новая модель.
+                        refresh_models: {
+                            action: 'gtsai/refresh_models',
+                            row: true,
+                            icon: 'pi pi-refresh',
+                            label: 'Обновить список моделей',
+                        },
+                    },
                     autocomplete: { tpl: '{$name}', limit: 0 },
                     fields: {
                         id: { type: 'view', class: 'gtsAIConn' },

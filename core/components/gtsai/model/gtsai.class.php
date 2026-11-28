@@ -197,16 +197,32 @@ class gtsAI
     /**
      * Токен этой сессии. Живёт рядом с сессией MODX, по одному на человека.
      */
+    /**
+     * Токен считается, а не хранится: HMAC от id сессии и пользователя.
+     *
+     * ⚠️ Раньше он лежал в $_SESSION и создавался первым /gtsai/settings. Виджет
+     * при открытии шлёт settings, chats и models разом, а сессии MODX в базе
+     * без блокировок: запрос, закончивший позже, записывал сессию БЕЗ токена.
+     * Дальше любая отправка - «обновите страницу», и то через раз. Нечего
+     * хранить - нечего и затирать.
+     */
     public function csrfToken()
     {
         if (session_status() !== PHP_SESSION_ACTIVE) @session_start();
+        return hash_hmac('sha256', session_id() . '|' . (int)$this->modx->user->id, $this->csrfSecret());
+    }
 
-        if (empty($_SESSION['gtsai_csrf'])) {
-            $_SESSION['gtsai_csrf'] = function_exists('random_bytes')
-                ? bin2hex(random_bytes(32))
-                : md5(uniqid('gtsai', true) . mt_rand());
-        }
-        return (string)$_SESSION['gtsai_csrf'];
+    /**
+     * Секрет сайта для токена: хеш конфигурационного файла MODX. Он свой у
+     * каждой установки (там пароль базы и ключи), не меняется сам и из веба не
+     * читается. Хранить отдельную настройку незачем: её создание первым
+     * запросом снова упиралось бы в ту же гонку.
+     */
+    protected function csrfSecret()
+    {
+        $file = MODX_CORE_PATH . 'config/' . MODX_CONFIG_KEY . '.inc.php';
+        $raw = is_file($file) ? (string)@file_get_contents($file) : '';
+        return hash('sha256', 'gtsai-csrf|' . $raw . '|' . MODX_CORE_PATH);
     }
 
     /**
@@ -1894,6 +1910,43 @@ class gtsAI
             $this->conn['api_key'],
         ];
         return 'models_' . (int)$this->conn['id'] . '_' . hash('sha256', serialize($connection));
+    }
+
+    /**
+     * Действия пакета для таблиц gtsAPI (api_action «gtsai/…»).
+     *
+     * Метод доступен через ЛЮБУЮ таблицу, которую видит пользователь, поэтому
+     * права проверяет каждый case сам (Extras/CLAUDE.md).
+     */
+    public function handleRequest($action, $data = [])
+    {
+        switch ($action) {
+            // Кнопка в строке подключения (Компоненты → ИИ → Подключения):
+            // перечитать список моделей у провайдера, не дожидаясь часа кэша.
+            case 'refresh_models':
+                if (!$this->modx->user->isMember(['Administrator'])) return $this->error('Доступ запрещен');
+                return $this->refreshModels(isset($data['id']) ? (int)$data['id'] : 0);
+        }
+        return $this->error('Неизвестное действие gtsAI: ' . $action);
+    }
+
+    /** Перечитать модели подключения и положить в тот же кэш, что читает чат. */
+    protected function refreshModels($connId)
+    {
+        $conn = $connId ? $this->modx->getObject('gtsAIConn', $connId) : null;
+        if (!$conn) return $this->error('Подключение не найдено.');
+        $this->conn = $conn->toArray();
+        if (trim((string)$this->conn['api_key']) === '') return $this->error('У подключения не заполнен ключ.');
+
+        $provider = gtsAIProvider::factory($this->conn);
+        if (!$provider) return $this->error('Неизвестный протокол подключения.');
+        $list = $provider->models();
+        if (!$list['success']) return $this->error('Провайдер не отдал список: ' . $list['message']);
+
+        $this->modx->cacheManager->set($this->modelsCacheKey(), $list['models'], 3600, ['cache_prefix' => 'gtsai/']);
+        $names = array_map(function ($m) { return $m['id']; }, $list['models']);
+        return $this->success('Моделей: ' . count($names) . '. ' . implode(', ', array_slice($names, 0, 30))
+            . (count($names) > 30 ? ' …' : ''), ['models' => $names]);
     }
 
     /**
