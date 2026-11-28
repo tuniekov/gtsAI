@@ -50,7 +50,8 @@ $g->setSetting(['name' => 'test_' . uniqid(), 'save_history' => 1]);
 
 $dir = $g->call('filesPath');
 $stored = 'test_' . uniqid() . '.md';
-$body = str_repeat("Строка регламента с кириллицей.\n", 3200); // ~102 тыс. символов
+$body = str_repeat("Строка регламента с кириллицей.\n", 3200) // ~102 тыс. символов
+    . "## 9. Практика\nПоследний раздел.\n";
 file_put_contents($dir . $stored, $body);
 $total = mb_strlen($body, 'UTF-8');
 
@@ -86,6 +87,41 @@ try {
     $last = end($msgs);
     check('с текстом — файл, потом вопрос', count($last['content']) === 2
         && $last['content'][1]['text'] === 'вопрос');
+
+    // --- дочитать обрезанный файл ----------------------------------------
+    check('без обрезки инструмента дочитывания нет',
+        !in_array('read_attachment', array_column($g->call('attachToolDefs'), 'name'), true));
+
+    $modx->setOption('gtsai_file_max_chars', 1000);
+    $msgs = $g->call('buildMessages', null, '', [$fid]);
+    $note = end($msgs)['content'][0]['text'];
+    check('в пометке — как дочитать: инструмент, file_id и from',
+        mb_strpos($note, 'read_attachment, file_id=' . $fid) !== false && mb_strpos($note, 'from=1000') !== false);
+    $g->setSetting(['name' => 'x', 'save_history' => 1, 'allow_gtsapi' => 0]);
+    check('инструмент есть и в чате без данных системы',
+        array_column($g->call('toolDefs'), 'name') === ['read_attachment']);
+
+    $read = '';
+    $from = 1000;
+    $calls = 0;
+    while ($from !== null && $calls < 20) {
+        $r = $g->call('capResult', $g->call('runTool', 'read_attachment', ['file_id' => $fid, 'from' => $from], []));
+        if (!isset($r['text'])) { check('кусок не урезан потолком ответа', false, json_encode($r, JSON_UNESCAPED_UNICODE)); break; }
+        $read .= $r['text'];
+        $from = $r['next_from'];
+        $calls++;
+    }
+    check('дочитано кусками до конца, без пропусков и повторов',
+        $read === mb_substr($body, 1000, null, 'UTF-8'), $calls . ' вызовов');
+
+    $r = $g->call('runTool', 'read_attachment', ['file_id' => $fid, 'find' => '## 9. практика'], []);
+    check('find находит раздел без учёта регистра', count($r['found']) === 1
+        && mb_substr($body, $r['found'][0]['from'], 14, 'UTF-8') === '## 9. Практика');
+
+    $r = $g->call('runTool', 'read_attachment', ['file_id' => $fid + 100000, 'from' => 0], []);
+    check('чужой или необрезанный файл не читается', isset($r['error']));
+    $modx->setOption('gtsai_file_max_chars', 300000);
+    $g->setSetting(['name' => 'test_' . uniqid(), 'save_history' => 1]);
 
     $chat = $g->call('resolveChat', ['page' => '/test'], $g->call('fileNames', [$fid]));
     check('заголовок чата из файла без текста — имя файла', $chat && $chat->get('title') === 'Регламент.md');

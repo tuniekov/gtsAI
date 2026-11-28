@@ -57,6 +57,16 @@ class gtsAI
     protected $turnFiles = [];
 
     /**
+     * @var array обрезанные текстовые вложения этого разговора: id => путь, имя.
+     * Только их и можно дочитать инструментом read_attachment - по id из
+     * запроса модели чужой файл не откроется.
+     */
+    protected $longFiles = [];
+
+    /** Сколько байт текста отдаёт один вызов read_attachment: с запасом под потолок capResult (40 000). */
+    const ATTACH_CHUNK_BYTES = 30000;
+
+    /**
      * Сколько байт шагов хода храним и пересылаем обратно. Больше - дороже
      * каждое следующее сообщение в этом чате: история уходит провайдеру целиком.
      */
@@ -432,7 +442,9 @@ class gtsAI
      */
     protected function toolDefs()
     {
-        if (empty($this->setting['allow_gtsapi'])) return [];
+        // Дочитать своё вложение можно и в чате без данных системы: это не
+        // доступ к базе, а продолжение файла, который человек сам прислал.
+        if (empty($this->setting['allow_gtsapi'])) return $this->attachToolDefs();
 
         // ⚠️ array_merge, а НЕ «+»: у обоих списков числовые ключи с нуля, и
         // оператор + оставил бы левый элемент, молча выбросив инструмент записи.
@@ -486,7 +498,96 @@ class gtsAI
                     'required'   => ['table'],
                 ],
             ],
-        ], $this->actionToolDefs(), $this->promptToolDefs(), $this->sheetToolDefs(), $this->fileToolDefs(), $this->sqlToolDefs(), $this->writeToolDefs());
+        ], $this->actionToolDefs(), $this->promptToolDefs(), $this->sheetToolDefs(), $this->fileToolDefs(), $this->attachToolDefs(), $this->sqlToolDefs(), $this->writeToolDefs());
+    }
+
+    /**
+     * Дочитать обрезанное текстовое вложение. Есть только тогда, когда в
+     * разговоре такое вложение есть (его отметил textToText), поэтому
+     * buildMessages должен отработать до toolDefs - так и есть в actionMessage.
+     */
+    protected function attachToolDefs()
+    {
+        if (!$this->longFiles) return [];
+        $list = [];
+        foreach ($this->longFiles as $id => $f) $list[] = $id . ' — «' . $f['name'] . '»';
+
+        return [[
+            'name'         => 'read_attachment',
+            'description'  =>
+                'Дочитать текстовый файл, который пользователь приложил к чату и который пришёл обрезанным. '
+                . 'Такие файлы: ' . implode('; ', $list) . '.' . "\n"
+                . 'from — позиция в символах, с которой читать (с места обрыва — число из пометки «показано N из M»). '
+                . 'Ответ: text, from, to, total и next_from — откуда читать дальше (null — конец файла).' . "\n"
+                . 'find — поиск фразы по всему файлу без учёта регистра: вернёт позиции совпадений с кусочком '
+                . 'текста вокруг; дальше читай с нужной позиции через from. Ищи заголовок раздела, если нужна одна часть.',
+            'input_schema' => [
+                'type'       => 'object',
+                'properties' => [
+                    'file_id' => ['type' => 'integer', 'description' => 'id файла из пометки (file_id=…)'],
+                    'from'    => ['type' => 'integer', 'description' => 'С какого символа читать'],
+                    'find'    => ['type' => 'string', 'description' => 'Найти фразу в файле вместо чтения'],
+                ],
+                'required'   => ['file_id'],
+            ],
+        ]];
+    }
+
+    /** Кусок обрезанного вложения или поиск по нему. */
+    protected function readAttachment(array $input)
+    {
+        $id = isset($input['file_id']) ? (int)$input['file_id'] : 0;
+        if (!isset($this->longFiles[$id])) {
+            return ['error' => 'Дочитать можно только обрезанные файлы этого чата: '
+                . implode(', ', array_keys($this->longFiles)) . '.'];
+        }
+        $f = $this->longFiles[$id];
+        $body = (string)@file_get_contents($f['path']);
+        if (!mb_check_encoding($body, 'UTF-8')) $body = (string)@iconv('windows-1251', 'UTF-8//IGNORE', $body);
+        $total = mb_strlen($body, 'UTF-8');
+
+        $find = isset($input['find']) ? trim((string)$input['find']) : '';
+        if ($find !== '') {
+            $hits = [];
+            $pos = 0;
+            while (count($hits) < 30 && ($p = mb_stripos($body, $find, $pos, 'UTF-8')) !== false) {
+                $start = max(0, $p - 60);
+                $hits[] = [
+                    'from' => $p,
+                    'text' => preg_replace('~\s+~u', ' ', mb_substr($body, $start, 200, 'UTF-8')),
+                ];
+                $pos = $p + max(1, mb_strlen($find, 'UTF-8'));
+            }
+            return [
+                'file'  => $f['name'],
+                'total' => $total,
+                'found' => $hits,
+                'hint'  => $hits ? 'Читай с нужной позиции: read_attachment с from=<позиция>.' : 'Не найдено. Попробуй короче или другим словом.',
+            ];
+        }
+
+        $from = isset($input['from']) ? max(0, (int)$input['from']) : 0;
+        if ($from >= $total) return ['file' => $f['name'], 'total' => $total, 'text' => '', 'next_from' => null,
+            'hint' => 'Файл кончился: всего ' . $total . ' символов.'];
+
+        // Режем по байтам (mb_strcut не рвёт букву): у кириллицы символ - два
+        // байта, и кусок «в символах» то влезал бы в потолок ответа, то нет.
+        $tail = mb_substr($body, $from, null, 'UTF-8');
+        $text = mb_strcut($tail, 0, self::ATTACH_CHUNK_BYTES, 'UTF-8');
+        $to   = $from + mb_strlen($text, 'UTF-8');
+        $next = $to < $total ? $to : null;
+
+        return [
+            'file'      => $f['name'],
+            'from'      => $from,
+            'to'        => $to,
+            'total'     => $total,
+            'next_from' => $next,
+            'text'      => $text,
+            'hint'      => $next === null
+                ? 'Это конец файла.'
+                : 'Прочитано до ' . $to . ' из ' . $total . '. Дальше: read_attachment с from=' . $next . '.',
+        ];
     }
 
     /**
@@ -1090,6 +1191,9 @@ class gtsAI
 
             case 'read_prompt':
                 return $this->readPrompt($input);
+
+            case 'read_attachment':
+                return $this->readAttachment($input);
 
             case 'sheet_list':
                 return $this->toolSheetList($input);
@@ -1860,10 +1964,11 @@ class gtsAI
      *
      * ⚠️ Был зашит 60 000 символов: регламент расчёта (98 тыс.) приходил без
      * последних разделов, и модель честно говорила «файл пришёл не целиком».
-     * При обрезке пишем, сколько показано из скольких, — чтобы и модель, и
-     * человек понимали, что видят не всё.
+     * При обрезке пишем, сколько показано из скольких, и как дочитать:
+     * инструмент read_attachment с id файла и позицией (см. attachToolDefs).
+     * Без $fileId (правила-файлы) дочитать нечем - там только пометка.
      */
-    protected function textToText($file, $name, $maxChars = 0)
+    protected function textToText($file, $name, $maxChars = 0, $fileId = 0)
     {
         if ($maxChars <= 0) {
             $maxChars = (int)$this->modx->getOption('gtsai_file_max_chars', null, 300000);
@@ -1876,11 +1981,21 @@ class gtsAI
         $body = (string)$body;
         $total = mb_strlen($body, 'UTF-8');
         if ($total > $maxChars) {
-            $body = mb_substr($body, 0, $maxChars, 'UTF-8')
-                . "\n…(файл обрезан: показано " . $maxChars . ' из ' . $total . ' символов; '
+            $note = "\n…(файл обрезан: показано " . $maxChars . ' из ' . $total . ' символов; '
                 . 'предел — системная настройка gtsai_file_max_chars)';
+            if ($fileId) {
+                $this->longFiles[(int)$fileId] = ['path' => $file, 'name' => $name];
+                $note .= "\n\nКАК ДОЧИТАТЬ «" . $name . "»: инструмент read_attachment, file_id=" . (int)$fileId . '.'
+                    . "\n- Продолжить с места обрыва: from=" . $maxChars . '. Каждый вызов отдаёт кусок и в next_from '
+                    . 'говорит, откуда читать дальше; next_from = null — файл кончился.'
+                    . "\n- Нужен конкретный раздел — сначала find=\"заголовок или фраза\": вернёт позиции совпадений, "
+                    . 'потом читай с найденной позиции. Не листай весь хвост, если вопрос про одну часть.'
+                    . "\n- Если ответ зависит от непрочитанной части, сначала дочитай её, а не отвечай по началу. "
+                    . 'Не говори пользователю, что файл пришёл не целиком, пока не попробовал дочитать.';
+            }
+            $body = mb_substr($body, 0, $maxChars, 'UTF-8') . $note;
         }
-        return "Файл «" . $name . "»:\n" . $body;
+        return "Файл «" . $name . "»" . ($fileId ? ' (file_id=' . (int)$fileId . ')' : '') . ":\n" . $body;
     }
 
     /** Расширения таблиц: их читаем сами. */
@@ -2184,7 +2299,7 @@ class gtsAI
             if (in_array(strtolower(pathinfo($name, PATHINFO_EXTENSION)), $this->textExtensions(), true)) {
                 $blocks[] = [
                     'type' => 'text',
-                    'text' => $this->textToText($full, $name),
+                    'text' => $this->textToText($full, $name, 0, (int)$id),
                 ];
                 continue;
             }
