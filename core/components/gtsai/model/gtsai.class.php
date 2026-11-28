@@ -118,7 +118,7 @@ class gtsAI
         // выключенном подтверждении - сразу править данные. Токен лежит в
         // сессии, выдаётся вместе с настройками и приходит заголовком
         // X-GTSAI-Token: прочитать его с чужого домена нельзя.
-        if (in_array($action, ['message', 'upload', 'apply', 'rollback'], true)) {
+        if (in_array($action, ['message', 'upload', 'apply', 'rollback', 'rename'], true)) {
             $deny = $this->checkCsrf($request);
             if ($deny !== '') return $this->error($deny);
         }
@@ -128,6 +128,7 @@ class gtsAI
             case 'settings': return $this->actionSettings($request);
             case 'chats':    return $this->actionChats($request);
             case 'chat':     return $this->actionChat($id);
+            case 'rename':   return $this->actionRename($request);
             case 'message':  return $this->actionMessage($request);
             case 'models':   return $this->actionModels($request);
             case 'upload':   return $this->actionUpload($request);
@@ -334,6 +335,27 @@ class gtsAI
             $rows[] = $msg->toArray();
         }
         return $this->success('', ['chat' => $chat->toArray(), 'rows' => $rows]);
+    }
+
+    /**
+     * Переименовать чат. Право то же, что на просмотр: свой чат или админ.
+     * Заголовок по умолчанию - первые слова вопроса, а по ним прошлый
+     * разговор в списке не найти («привет», «прочитай файл»).
+     */
+    protected function actionRename(array $request)
+    {
+        $id = isset($request['chat_id']) ? (int)$request['chat_id'] : 0;
+        if (!$id) return $this->error('Не указан чат.');
+        if (!$chat = $this->modx->getObject('gtsAIChat', $id)) return $this->error('Чат не найден.');
+        if (!$this->canSeeChat($chat)) return $this->error('Нет доступа к этому чату.');
+
+        $title = isset($request['title']) ? trim(preg_replace('~\s+~u', ' ', (string)$request['title'])) : '';
+        if ($title === '') return $this->error('Название не может быть пустым.');
+        $title = mb_substr($title, 0, 120, 'UTF-8');
+
+        $chat->set('title', $title);
+        if (!$chat->save()) return $this->error('Не удалось сохранить название.');
+        return $this->success('', ['data' => ['id' => (int)$chat->id, 'title' => $title]]);
     }
 
     protected function canSeeChat($chat)
@@ -1368,8 +1390,14 @@ class gtsAI
             exit();
         }
 
+        $fileIds = isset($request['file_ids']) && is_array($request['file_ids'])
+            ? array_values(array_filter(array_map('intval', $request['file_ids']))) : [];
+
+        // Файл без вопроса - тоже сообщение: виджет такую отправку разрешает,
+        // и раньше она падала здесь «пустым сообщением», а человек видел, что
+        // файл ушёл, но модель его не читала.
         $text = isset($request['text']) ? trim((string)$request['text']) : '';
-        if ($text === '') {
+        if ($text === '' && !$fileIds) {
             $this->sseStart();
             $this->sse('error', ['message' => 'Пустое сообщение.']);
             exit();
@@ -1378,10 +1406,7 @@ class gtsAI
         $this->pickModel($request);
         $this->pickConfirm($request);
 
-        $fileIds = isset($request['file_ids']) && is_array($request['file_ids'])
-            ? array_map('intval', $request['file_ids']) : [];
-
-        $chat       = $this->resolveChat($request, $text);
+        $chat       = $this->resolveChat($request, $text !== '' ? $text : $this->fileNames($fileIds));
         $this->chat = $chat;
         // Историю собираем ДО записи вопроса, иначе он уедет в запрос дважды.
         $messages   = $this->buildMessages($chat, $text, $fileIds);
@@ -1831,18 +1856,29 @@ class gtsAI
     }
 
     /**
-     * Текст файла для модели. Режем по объёму: регламент на сотню страниц
-     * иначе съест контекст и деньги.
+     * Текст файла для модели. Предел — системная настройка gtsai_file_max_chars.
+     *
+     * ⚠️ Был зашит 60 000 символов: регламент расчёта (98 тыс.) приходил без
+     * последних разделов, и модель честно говорила «файл пришёл не целиком».
+     * При обрезке пишем, сколько показано из скольких, — чтобы и модель, и
+     * человек понимали, что видят не всё.
      */
-    protected function textToText($file, $name, $maxChars = 60000)
+    protected function textToText($file, $name, $maxChars = 0)
     {
+        if ($maxChars <= 0) {
+            $maxChars = (int)$this->modx->getOption('gtsai_file_max_chars', null, 300000);
+            if ($maxChars <= 0) $maxChars = 300000;
+        }
         $body = (string)file_get_contents($file);
         if (!mb_check_encoding($body, 'UTF-8')) {
             $body = @iconv('windows-1251', 'UTF-8//IGNORE', $body);
         }
         $body = (string)$body;
-        if (mb_strlen($body) > $maxChars) {
-            $body = mb_substr($body, 0, $maxChars) . "\n…(файл обрезан)";
+        $total = mb_strlen($body, 'UTF-8');
+        if ($total > $maxChars) {
+            $body = mb_substr($body, 0, $maxChars, 'UTF-8')
+                . "\n…(файл обрезан: показано " . $maxChars . ' из ' . $total . ' символов; '
+                . 'предел — системная настройка gtsai_file_max_chars)';
         }
         return "Файл «" . $name . "»:\n" . $body;
     }
@@ -3293,13 +3329,24 @@ class gtsAI
         $blocks = $this->fileBlocks($fileIds);
         if ($blocks) {
             // Файлы идут ПЕРЕД текстом: так модель сначала видит документ, а
-            // потом вопрос о нём.
-            $blocks[] = ['type' => 'text', 'text' => $text];
+            // потом вопрос о нём. Пустой текстовый блок провайдер отвергает,
+            // поэтому без вопроса уходят одни файлы.
+            if ($text !== '') $blocks[] = ['type' => 'text', 'text' => $text];
             $messages[] = ['role' => 'user', 'content' => $blocks];
         } else {
             $messages[] = ['role' => 'user', 'content' => $text];
         }
         return $messages;
+    }
+
+    /** Имена вложений через запятую: заголовок чата и подпись в истории. */
+    protected function fileNames(array $ids)
+    {
+        $names = [];
+        foreach ($ids as $id) {
+            if ($obj = $this->modx->getObject('gtsAIFile', (int)$id)) $names[] = $obj->get('name');
+        }
+        return implode(', ', $names);
     }
 
     /** Привязать загруженные файлы к чату — для истории и для прав. */
@@ -3332,7 +3379,11 @@ class gtsAI
         // с чистого листа: в истории оставался только текст ответа, и модель
         // заново искала то, что уже нашла.
         $pack = [];
-        if ($fileIds) $pack['file_ids'] = $fileIds;
+        if ($fileIds) {
+            $pack['file_ids'] = $fileIds;
+            // Имена - чтобы открытый заново чат показал, что было приложено.
+            $pack['file_names'] = $this->fileNames($fileIds);
+        }
 
         if ($turn) {
             // ⚠️ Список вызовов храним ОТДЕЛЬНО от самого хода.
