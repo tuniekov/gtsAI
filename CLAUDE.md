@@ -63,6 +63,24 @@ CRUD gtsAPI, тем же путём, что менеджер мышкой. От�
 | `read_rows` | **сквозной проброс запроса в `read` gtsAPI**: `filters` с `matchMode` и `constraints`, `sortField`/`sortOrder`, `multiSortMeta`, `limit`, `offset`, `ids` |
 | `read_attachment` | дочитать текстовое вложение, обрезанное на `gtsai_file_max_chars`: `from` (кусок ~30 КБ, в ответе `next_from`) или `find` (позиции фразы). Есть только когда в разговоре есть обрезанный файл, и только для таких файлов; работает и без `allow_gtsapi` |
 
+### Данные страницы сразу: `context_action`
+
+Поле настройки чата «Действие контекста» — `таблица:пакет/метод`. На каждом сообщении шлюз один раз зовёт его
+мостом (как `run_action`, с областью страницы `raschet_id` / `order_id` / `smena_id`) и кладёт `data.text` модели
+**вторым блоком system** со своей точкой кэша: первый блок — стабильный промпт, его кэш данные страницы не сбивают.
+Действие объявляется в таблице с `'ai':1, 'ai_read':1` (иначе gtsAPI не пустит), нужен `allow_gtsapi`. Ошибка — в лог
+MODX, ответ идёт без контекста. Потолок — `CONTEXT_MAX_CHARS`. Пример: чат `raschet` на m28 —
+`gsProduct:gtsshop/ai_raschet_context` (справки для менеджеров по изделиям расчёта, засевает gsRaschet `data.js`).
+
+### Картинки в ответе инструмента: контракт `ai_images`
+
+Пакет может вернуть из действия ключ `ai_images: [{name, svg} | {name, mime, data(base64)}]`. Шлюз убирает его из
+JSON и отдаёт модели изображениями в `tool_result` (до `TOOL_IMAGES_MAX` = 4, длинная сторона до 1568 px). SVG
+провайдер не принимает — `svgToPng`: `rsvg-convert` (настройка `gtsai_rsvg_path`, на modx28 стоит `librsvg2-bin`),
+иначе Imagick с SVG; нечем — `images_error` в ответе. В историю картинки не идут (`turnWithoutImages` — пометка
+вместо base64). OpenAI: `role: tool` только текст, картинки — следом сообщением `user`. Пример — gtsShop
+`ai_product_image` (эскизы справки и чертежи галереи).
+
 ### Вложения: текст в запросе и дочитывание
 
 Текстовый файл (`txt`, `md`, `json`…) уходит модели целиком до `gtsai_file_max_chars` (300 000 символов). Длиннее —

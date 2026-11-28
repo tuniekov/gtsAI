@@ -32,7 +32,8 @@ class gtsAIProviderOpenAI extends gtsAIProvider
     {
         $messages = $this->convertMessages($req['messages']);
         if (!empty($req['system'])) {
-            array_unshift($messages, ['role' => 'system', 'content' => $req['system']]);
+            $system = $req['system'] . (!empty($req['system_context']) ? "\n\n" . $req['system_context'] : '');
+            array_unshift($messages, ['role' => 'system', 'content' => $system]);
         }
         $body = [
             'model'      => $req['model'],
@@ -71,6 +72,7 @@ class gtsAIProviderOpenAI extends gtsAIProvider
 
             $parts = [];
             $calls = [];
+            $toolImages = [];
             foreach ($message['content'] as $block) {
                 switch ($block['type']) {
                     case 'tool_use':
@@ -84,10 +86,27 @@ class gtsAIProviderOpenAI extends gtsAIProvider
                         ];
                         break;
                     case 'tool_result':
+                        // У Anthropic в ответе инструмента бывают картинки, а
+                        // сообщение role: tool в OpenAI - только текст. Текст
+                        // оставляем в нём, картинки - следом сообщением user.
+                        $content = $block['content'];
+                        if (is_array($content)) {
+                            $texts = [];
+                            foreach ($content as $part) {
+                                if ($part['type'] === 'text') $texts[] = $part['text'];
+                                if ($part['type'] === 'image') {
+                                    $toolImages[] = [
+                                        'type' => 'image_url',
+                                        'image_url' => ['url' => 'data:' . $part['source']['media_type'] . ';base64,' . $part['source']['data']],
+                                    ];
+                                }
+                            }
+                            $content = implode("\n", $texts);
+                        }
                         $converted[] = [
                             'role' => 'tool',
                             'tool_call_id' => $block['tool_use_id'],
-                            'content' => $block['content'],
+                            'content' => $content,
                         ];
                         break;
                     case 'text':
@@ -110,6 +129,10 @@ class gtsAIProviderOpenAI extends gtsAIProvider
                 $out = ['role' => $message['role'], 'content' => $content];
                 if ($calls) $out['tool_calls'] = $calls;
                 $converted[] = $out;
+            }
+            if ($toolImages) {
+                array_unshift($toolImages, ['type' => 'text', 'text' => 'Картинки из ответа инструмента:']);
+                $converted[] = ['role' => 'user', 'content' => $toolImages];
             }
         }
         return $converted;

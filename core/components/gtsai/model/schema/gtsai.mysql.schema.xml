@@ -27,6 +27,10 @@
         <field key="conn_id" dbtype="int" precision="10" attributes="unsigned" phptype="integer" null="true" default="0"/>
         <field key="model" dbtype="varchar" precision="191" phptype="string" null="true" default=""/>
         <field key="prompt" dbtype="mediumtext" phptype="string" null="true"/>
+        <!-- Действие контекста «таблица:пакет/метод»: шлюз зовёт его на каждом
+             сообщении с областью страницы (raschet_id…), ответ data.text
+             уходит модели отдельным блоком системного промпта. -->
+        <field key="context_action" dbtype="varchar" precision="255" phptype="string" null="true" default=""/>
         <field key="groups" dbtype="varchar" precision="255" phptype="string" null="true" default=""/>
         <field key="allow_gtsapi" dbtype="tinyint" precision="1" attributes="unsigned" phptype="integer" null="false" default="1"/>
         <field key="allow_sql" dbtype="tinyint" precision="1" attributes="unsigned" phptype="integer" null="false" default="0"/>

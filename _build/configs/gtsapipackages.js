@@ -39,7 +39,7 @@ export default {
             gtsAISetting: {
                 table: 'gtsAISetting',
                 class: 'gtsAISetting',
-                version: 7,
+                version: 8,   // 8 — context_action (данные страницы сразу)
                 authenticated: true,
                 groups: 'Administrator',
                 // ИИ правит собственные промпты. Отдельной проверки «только
@@ -83,6 +83,9 @@ export default {
                         // Промпт длинный и в таблице раздвигал колонки: показываем
                         // первые 100 символов, полный текст - в подсказке и в форме.
                         prompt: { label: 'Системный промпт', type: 'textarea', truncate: 100, class: 'gtsAISetting' },
+                        // Данные страницы, которые модель получает сразу, без вызова инструмента:
+                        // «таблица:пакет/метод», действие объявлено в таблице с 'ai':1, 'ai_read':1.
+                        context_action: { label: 'Действие контекста (таблица:пакет/метод)', type: 'text', truncate: 60, class: 'gtsAISetting' },
                         groups: { label: 'Группы MODX (через запятую)', type: 'text', class: 'gtsAISetting' },
                         allow_gtsapi: { label: 'Доступ к gtsAPI', type: 'boolean', class: 'gtsAISetting' },
                         allow_sql: { label: 'Доступ к SQL (только чтение)', type: 'boolean', class: 'gtsAISetting' },

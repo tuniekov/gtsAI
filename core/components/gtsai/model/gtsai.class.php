@@ -646,6 +646,187 @@ class gtsAI
         return isset($resp['data']) ? $resp['data'] : $resp;
     }
 
+    /* ------------------------------------------------------------------ *
+     *  Данные страницы и картинки из ответов инструментов
+     * ------------------------------------------------------------------ */
+
+    /** Потолок текста от действия контекста, символов. */
+    const CONTEXT_MAX_CHARS = 80000;
+
+    /** Картинок из одного ответа инструмента. */
+    const TOOL_IMAGES_MAX = 4;
+
+    /** Длинная сторона картинки для модели: больше провайдер всё равно ужмёт. */
+    const TOOL_IMAGE_SIDE = 1568;
+
+    /**
+     * Действие контекста настройки чата: «таблица:пакет/метод». Шлюз зовёт его
+     * с областью страницы (raschet_id…), ответ data.text кладёт модели сразу.
+     *
+     * Сам шлюз ничего не знает о том, что там: справки изделий расчёта, состав
+     * заказа - решает пакет, которому принадлежит действие. Действие проходит
+     * тем же мостом, что run_action, поэтому в таблице оно объявлено с
+     * 'ai':1, 'ai_read':1 - иначе gtsAPI его не пустит.
+     *
+     * Ошибка контекста ответ не ломает: модель работает без него, а причина
+     * пишется в лог MODX.
+     */
+    protected function pageContext(array $scope)
+    {
+        $spec = trim((string)(isset($this->setting['context_action']) ? $this->setting['context_action'] : ''));
+        if ($spec === '' || strpos($spec, ':') === false || empty($this->setting['allow_gtsapi'])) return '';
+        list($table, $action) = array_map('trim', explode(':', $spec, 2));
+        if ($table === '' || $action === '') return '';
+        if ($this->tableAllowed($table) !== '') return '';
+
+        $resp = $this->needBridge()->call($table, $action, $scope);
+        if (empty($resp['success'])) {
+            $this->modx->log(modX::LOG_LEVEL_ERROR, '[gtsAI] действие контекста ' . $spec . ': '
+                . (isset($resp['message']) ? $resp['message'] : 'без ответа'));
+            return '';
+        }
+        $text = isset($resp['data']['text']) ? trim((string)$resp['data']['text']) : '';
+        if (mb_strlen($text, 'UTF-8') > self::CONTEXT_MAX_CHARS) {
+            $text = mb_substr($text, 0, self::CONTEXT_MAX_CHARS, 'UTF-8') . "\n…(данные страницы обрезаны)";
+        }
+        return $text;
+    }
+
+    /**
+     * Забрать картинки из ответа инструмента (ключ ai_images) и превратить в
+     * блоки изображений. Контракт для пакетов:
+     *   ai_images: [{name, svg: "<svg…>"} | {name, mime, data: base64}]
+     * SVG провайдер не принимает - рендерим в PNG (rsvg-convert, иначе Imagick).
+     * Что не получилось, пишется в ответ (images_error), чтобы модель знала.
+     */
+    protected function pullImages(&$result)
+    {
+        if (!is_array($result) || empty($result['ai_images']) || !is_array($result['ai_images'])) {
+            if (is_array($result)) unset($result['ai_images']);
+            return [];
+        }
+        $total = count($result['ai_images']);
+        $list = array_slice($result['ai_images'], 0, self::TOOL_IMAGES_MAX);
+        unset($result['ai_images']);
+
+        $blocks = [];
+        $errors = [];
+        foreach ($list as $img) {
+            $name = isset($img['name']) ? (string)$img['name'] : 'картинка';
+            $png = null;
+            $mime = '';
+            if (!empty($img['svg'])) {
+                $png = $this->svgToPng((string)$img['svg']);
+                $mime = 'image/png';
+                if ($png === null) { $errors[] = $name . ': на сервере нечем превратить SVG в картинку (нужен rsvg-convert или Imagick)'; continue; }
+            } elseif (!empty($img['data'])) {
+                $png = base64_decode((string)$img['data'], true);
+                $mime = isset($img['mime']) ? strtolower((string)$img['mime']) : '';
+            }
+            if (!$png) { $errors[] = $name . ': пустая картинка'; continue; }
+
+            $block = $this->imageBlock($png, $mime);
+            if (!$block) { $errors[] = $name . ': формат ' . $mime . ' не поддерживается'; continue; }
+            $blocks[] = ['type' => 'text', 'text' => 'Картинка: ' . $name];
+            $blocks[] = $block;
+        }
+        if ($total > self::TOOL_IMAGES_MAX) $errors[] = 'показаны первые ' . self::TOOL_IMAGES_MAX . ' из ' . $total;
+        if ($errors) $result['images_error'] = implode('; ', $errors);
+        return $blocks;
+    }
+
+    /** Блок изображения для провайдера; большое - ужимаем по длинной стороне. */
+    protected function imageBlock($bytes, $mime)
+    {
+        $info = @getimagesizefromstring($bytes);
+        if (!$info) return null;
+        $mime = $info['mime'];
+        if (!in_array($mime, ['image/png', 'image/jpeg', 'image/gif', 'image/webp'], true)) return null;
+
+        if (max($info[0], $info[1]) > self::TOOL_IMAGE_SIDE && function_exists('imagecreatefromstring')) {
+            $src = @imagecreatefromstring($bytes);
+            if ($src) {
+                $k = self::TOOL_IMAGE_SIDE / max($info[0], $info[1]);
+                $w = max(1, (int)round($info[0] * $k));
+                $h = max(1, (int)round($info[1] * $k));
+                $dst = imagecreatetruecolor($w, $h);
+                imagefill($dst, 0, 0, imagecolorallocate($dst, 255, 255, 255));
+                imagecopyresampled($dst, $src, 0, 0, 0, 0, $w, $h, $info[0], $info[1]);
+                ob_start();
+                imagepng($dst);
+                $bytes = ob_get_clean();
+                $mime = 'image/png';
+                imagedestroy($src);
+                imagedestroy($dst);
+            }
+        }
+        return ['type' => 'image', 'source' => ['type' => 'base64', 'media_type' => $mime, 'data' => base64_encode($bytes)]];
+    }
+
+    /**
+     * SVG → PNG. Сначала rsvg-convert (системная настройка gtsai_rsvg_path,
+     * по умолчанию ищется в PATH), потом Imagick. Нет ни того, ни другого - null.
+     */
+    protected function svgToPng($svg)
+    {
+        $bin = trim((string)$this->modx->getOption('gtsai_rsvg_path', null, 'rsvg-convert'));
+        if ($bin !== '' && function_exists('proc_open')) {
+            // Белый фон: прозрачный PNG на тёмной подложке у модели теряет линии.
+            $cmd = escapeshellarg($bin) . ' -w 1200 -b white -f png';
+            $proc = @proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+            if (is_resource($proc)) {
+                fwrite($pipes[0], $svg);
+                fclose($pipes[0]);
+                $png = stream_get_contents($pipes[1]);
+                fclose($pipes[1]);
+                fclose($pipes[2]);
+                $code = proc_close($proc);
+                if ($code === 0 && $png !== '' && strncmp($png, "\x89PNG", 4) === 0) return $png;
+            }
+        }
+        if (class_exists('Imagick')) {
+            try {
+                $im = new Imagick();
+                $im->setBackgroundColor(new ImagickPixel('white'));
+                $im->setResolution(300, 300);
+                $im->readImageBlob(strpos($svg, '<?xml') === 0 ? $svg : '<?xml version="1.0" encoding="UTF-8"?>' . $svg);
+                $im->setImageFormat('png');
+                if ($im->getImageWidth() > 1200) $im->resizeImage(1200, 0, Imagick::FILTER_LANCZOS, 1);
+                $png = $im->getImageBlob();
+                $im->clear();
+                if ($png !== '') return $png;
+            } catch (\Throwable $e) {
+                $this->modx->log(modX::LOG_LEVEL_ERROR, '[gtsAI] SVG → PNG через Imagick: ' . $e->getMessage());
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Ход для истории - без картинок: они весят сотни килобайт, а ход
+     * переотправляется со следующими сообщениями. Вместо картинки остаётся
+     * пометка - модель знает, что смотрела, и при нужде запросит снова.
+     */
+    protected function turnWithoutImages(array $turn)
+    {
+        foreach ($turn as &$step) {
+            if (!isset($step['content']) || !is_array($step['content'])) continue;
+            foreach ($step['content'] as &$block) {
+                if (!is_array($block) || ($block['type'] ?? '') !== 'tool_result' || !is_array($block['content'] ?? null)) continue;
+                $parts = [];
+                foreach ($block['content'] as $part) {
+                    $parts[] = ($part['type'] ?? '') === 'image'
+                        ? ['type' => 'text', 'text' => '[картинка была показана; при нужде запроси снова]']
+                        : $part;
+                }
+                $block['content'] = $parts;
+            }
+            unset($block);
+        }
+        unset($step);
+        return $turn;
+    }
+
     /**
      * Инструмент выдачи файла. Модель готовит содержимое, сервер кладёт его в
      * хранилище чата и отдаёт ссылку на скачивание.
@@ -1556,6 +1737,9 @@ class gtsAI
         $toolNames = array_column($toolDefs, 'name');
         // Область работы задаёт сервер из GET страницы, модель её не заполняет.
         $scope    = $this->scopeFromRequest($request);
+        // Данные страницы - один раз на сообщение, а не на каждый шаг цикла:
+        // за полминуты ответа они не меняются, а запрос к базе не бесплатный.
+        $context  = $this->pageContext($scope);
 
         $answerAll   = '';
         $usedTools   = [];
@@ -1576,6 +1760,7 @@ class gtsAI
             $provider->stream([
                 'model'      => $this->conn['model'],
                 'system'     => $this->systemPrompt($request, $scope),
+                'system_context' => $context,
                 'messages'   => $messages,
                 'tools'      => $toolDefs,
                 // Потолок длины одного ответа. Это не предел модели (opus-5-5
@@ -1633,11 +1818,15 @@ class gtsAI
                 } else {
                     $result = $this->runTool($call['name'], (array)$call['input'], $scope);
                 }
+                // Картинки (ключ ai_images) уходят изображениями, а не base64
+                // в JSON: так модель их видит, и потолок capResult они не съедают.
+                $images = $this->pullImages($result);
                 $result = $this->capResult($result);
+                $json   = json_encode($result, JSON_UNESCAPED_UNICODE);
                 $results[] = [
                     'type'        => 'tool_result',
                     'tool_use_id' => $call['id'],
-                    'content'     => json_encode($result, JSON_UNESCAPED_UNICODE),
+                    'content'     => $images ? array_merge([['type' => 'text', 'text' => $json]], $images) : $json,
                 ];
             }
             $messages[] = ['role' => 'user', 'content' => $results];
@@ -1683,7 +1872,7 @@ class gtsAI
             $answerAll,
             isset($usage['out']) ? (int)$usage['out'] : 0,
             [],
-            array_slice($messages, $turnStart)
+            $this->turnWithoutImages(array_slice($messages, $turnStart))
         );
         $this->writeLog(
             $chat, $usage, $started,

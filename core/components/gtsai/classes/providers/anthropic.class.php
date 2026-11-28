@@ -38,6 +38,16 @@ class gtsAIProviderAnthropic extends gtsAIProvider
                 'text'          => $req['system'],
                 'cache_control' => ['type' => 'ephemeral'],
             ]];
+            // Данные страницы (действие контекста) - ВТОРЫМ блоком: они
+            // меняются вместе со страницей, и в первом блоке сбивали бы кэш
+            // стабильного промпта. Своя точка кэша: внутри чата они обычно те же.
+            if (!empty($req['system_context'])) {
+                $body['system'][] = [
+                    'type'          => 'text',
+                    'text'          => $req['system_context'],
+                    'cache_control' => ['type' => 'ephemeral'],
+                ];
+            }
         }
         if (!empty($req['tools']))  $body['tools']  = $req['tools'];
         if ($stream)                $body['stream'] = true;
