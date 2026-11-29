@@ -20,7 +20,7 @@ prompt.get(['username','password'], async function (err, result) {
 
     let error = null;
     try {
-        const url = `${process.env.VITE_APP_PROTOCOL}://${process.env.VITE_APP_HOST}/api/security/login`
+        const url = `${process.env.VITE_APP_PROTOCOL}://${process.env.VITE_APP_HOST}/${process.env.VITE_GTSAPI_PATH || 'gtsapi'}/security/login`
         // Axios automatically serializes `{ answer: 42 }` into JSON.
         const res = await axios.post(url, { username: result.username, password: result.password })
 

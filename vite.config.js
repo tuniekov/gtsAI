@@ -51,7 +51,7 @@ export default defineConfig(async ({mode})=>{
         plugins: [vue(),tailwindcss()],
         server: {
             proxy: {
-                '/api': {
+                ['/' + (process.env.VITE_GTSAPI_PATH || 'gtsapi')]: {
                     target: `${process.env.VITE_APP_PROTOCOL}://${process.env.VITE_APP_HOST}/`,
                     changeOrigin: true,
                     headers: {

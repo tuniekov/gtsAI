@@ -93,7 +93,7 @@ if(config.assets){
 }
 let error = null;
 try {
-    const url = `${process.env.VITE_APP_PROTOCOL}://${process.env.VITE_APP_HOST}/api/package`
+    const url = `${process.env.VITE_APP_PROTOCOL}://${process.env.VITE_APP_HOST}/${process.env.VITE_GTSAPI_PATH || 'gtsapi'}/package`
     //console.log('url',url)
     const res = await axios.post(url,form,{
         headers: { Authorization: `Bearer ${process.env.VITE_DEV_TOKEN}` }
