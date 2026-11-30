@@ -161,7 +161,7 @@ export default {
             gtsAISettingFile: {
                 table: 'gtsAISettingFile',
                 class: 'gtsAISettingFile',
-                version: 2,
+                version: 3,   // 3 — даты с временем (datetime)
                 authenticated: true,
                 groups: 'Administrator',
                 ai: 1,
@@ -188,7 +188,7 @@ export default {
                         size: { label: 'Размер', type: 'number', readonly: 1, class: 'gtsAISettingFile' },
                         active: { label: 'Включён', type: 'boolean', class: 'gtsAISettingFile' },
                         rank: { label: 'Порядок', type: 'number', class: 'gtsAISettingFile' },
-                        createdon: { label: 'Добавлен', type: 'date', readonly: 1, class: 'gtsAISettingFile' },
+                        createdon: { label: 'Добавлен', type: 'datetime', readonly: 1, class: 'gtsAISettingFile' },
                     },
                 },
             },
@@ -197,7 +197,7 @@ export default {
             gtsAIChat: {
                 table: 'gtsAIChat',
                 class: 'gtsAIChat',
-                version: 1,
+                version: 2,   // 2 — даты с временем (datetime)
                 authenticated: true,
                 groups: 'Administrator',
                 active: true,
@@ -222,8 +222,8 @@ export default {
                         setting: { label: 'Настройки', type: 'text', class: 'gtsAIChat' },
                         title: { label: 'Чат', type: 'text', class: 'gtsAIChat' },
                         page_url: { label: 'Страница', type: 'text', class: 'gtsAIChat' },
-                        createdon: { label: 'Создан', type: 'date', readonly: 1, class: 'gtsAIChat' },
-                        updatedon: { label: 'Обновлён', type: 'date', readonly: 1, class: 'gtsAIChat' },
+                        createdon: { label: 'Создан', type: 'datetime', readonly: 1, class: 'gtsAIChat' },
+                        updatedon: { label: 'Обновлён', type: 'datetime', readonly: 1, class: 'gtsAIChat' },
                     },
                 },
             },
@@ -231,7 +231,7 @@ export default {
             gtsAIMessage: {
                 table: 'gtsAIMessage',
                 class: 'gtsAIMessage',
-                version: 1,
+                version: 2,   // 2 — даты с временем (datetime)
                 authenticated: true,
                 groups: 'Administrator',
                 active: true,
@@ -245,7 +245,7 @@ export default {
                         tokens_in: { label: 'Токены вход', type: 'number', class: 'gtsAIMessage' },
                         tokens_out: { label: 'Токены выход', type: 'number', class: 'gtsAIMessage' },
                         batch_id: { label: 'Пакет правок', type: 'text', class: 'gtsAIMessage' },
-                        createdon: { label: 'Когда', type: 'date', readonly: 1, class: 'gtsAIMessage' },
+                        createdon: { label: 'Когда', type: 'datetime', readonly: 1, class: 'gtsAIMessage' },
                     },
                 },
             },
@@ -254,7 +254,7 @@ export default {
             gtsAILog: {
                 table: 'gtsAILog',
                 class: 'gtsAILog',
-                version: 1,
+                version: 2,   // 2 — даты с временем (datetime)
                 authenticated: true,
                 groups: 'Administrator',
                 active: true,
@@ -263,7 +263,7 @@ export default {
                     query: { sortby: { 'gtsAILog.id': 'DESC' } },
                     fields: {
                         id: { type: 'view', class: 'gtsAILog' },
-                        createdon: { label: 'Когда', type: 'date', readonly: 1, class: 'gtsAILog' },
+                        createdon: { label: 'Когда', type: 'datetime', readonly: 1, class: 'gtsAILog' },
                         user_id: { label: 'Пользователь', type: 'autocomplete', table: 'modUser', class: 'gtsAILog' },
                         setting: { label: 'Настройки', type: 'text', class: 'gtsAILog' },
                         model: { label: 'Модель', type: 'text', class: 'gtsAILog' },

@@ -66,6 +66,15 @@ class gtsAI
     /** @var array книги Excel, приложенные в этом разговоре: путь => имя (см. fileBlocks) */
     protected $attachedSheets = [];
 
+    /**
+     * @var array большие PDF этого разговора, отданные карточкой: id => [path, name, meta].
+     * Только их и читают инструменты pdf_* - по id из запроса модели чужой файл не откроется.
+     */
+    protected $pdfFiles = [];
+
+    /** @var gtsAIPdf|null */
+    protected $pdf = null;
+
     /** Сколько байт текста отдаёт один вызов read_attachment: с запасом под потолок capResult (40 000). */
     const ATTACH_CHUNK_BYTES = 30000;
 
@@ -464,7 +473,7 @@ class gtsAI
         // Дочитать своё вложение можно и в чате без данных системы: это не
         // доступ к базе, а продолжение файла, который человек сам прислал.
         // То же для приложенных таблиц: sheet_* в таком чате видят только их.
-        if (empty($this->setting['allow_gtsapi'])) return array_merge($this->attachToolDefs(), $this->sheetToolDefs());
+        if (empty($this->setting['allow_gtsapi'])) return array_merge($this->attachToolDefs(), $this->pdfToolDefs(), $this->sheetToolDefs());
 
         // ⚠️ array_merge, а НЕ «+»: у обоих списков числовые ключи с нуля, и
         // оператор + оставил бы левый элемент, молча выбросив инструмент записи.
@@ -518,7 +527,7 @@ class gtsAI
                     'required'   => ['table'],
                 ],
             ],
-        ], $this->actionToolDefs(), $this->promptToolDefs(), $this->sheetToolDefs(), $this->fileToolDefs(), $this->attachToolDefs(), $this->sqlToolDefs(), $this->writeToolDefs());
+        ], $this->actionToolDefs(), $this->promptToolDefs(), $this->sheetToolDefs(), $this->fileToolDefs(), $this->attachToolDefs(), $this->pdfToolDefs(), $this->sqlToolDefs(), $this->writeToolDefs());
     }
 
     /**
@@ -551,6 +560,155 @@ class gtsAI
                 'required'   => ['file_id'],
             ],
         ]];
+    }
+
+    /* ------------------------------------------------------------------ *
+     *  Большие PDF: карточка + pdf_find / pdf_pages / pdf_page_image
+     * ------------------------------------------------------------------ */
+
+    /** Разбор PDF (poppler), один на запрос. */
+    protected function pdf()
+    {
+        if (!$this->pdf) {
+            require_once $this->config['classesPath'] . 'pdf.class.php';
+            $this->pdf = new gtsAIPdf($this->modx, $this->cachePath('pdf'));
+        }
+        return $this->pdf;
+    }
+
+    /**
+     * Блок для PDF-вложения. null - отдать как раньше, целиком (маленький PDF
+     * у Anthropic: модель видит и текст, и картинки страниц).
+     *
+     * Карточкой идёт PDF больше gtsai_pdf_native_pages страниц (20) или 5 МБ, а
+     * на OpenAI-подключении - любой: документы целиком там не принимаются.
+     */
+    protected function pdfBlock($id, $name, $full)
+    {
+        $size = (int)@filesize($full);
+        $openai = strtolower((string)$this->conn['protocol']) === 'openai';
+        $maxPages = max(1, (int)$this->modx->getOption('gtsai_pdf_native_pages', null, 20));
+
+        if (!$this->pdf()->available()) {
+            if (!$openai && $size <= 5 * 1048576) return null;
+            return ['type' => 'text', 'text' => 'Файл «' . $name . '» (PDF, ' . round($size / 1048576, 1) . ' МБ) '
+                . 'не разобран: на сервере нет poppler, а целиком такой файл в запрос не помещается. Скажи пользователю, '
+                . 'что администратору нужно поставить poppler по docs/ustanovka-pdf.md пакета gtsAI.'];
+        }
+
+        $meta = $this->pdf()->index($full, $error);
+        if (!$meta) {
+            if (!$openai && $size <= 5 * 1048576) return null;
+            return ['type' => 'text', 'text' => 'Файл «' . $name . '» (PDF) не удалось разобрать: ' . $error . '.'];
+        }
+        if (!$openai && $meta['pages'] <= $maxPages && $size <= 5 * 1048576) return null;
+
+        $this->pdfFiles[(int)$id] = ['path' => $full, 'name' => $name, 'meta' => $meta];
+        return ['type' => 'text', 'text' => $this->pdf()->card((int)$id, $name, $meta)];
+    }
+
+    protected function pdfToolDefs()
+    {
+        if (!$this->pdfFiles) return [];
+        $list = [];
+        foreach ($this->pdfFiles as $id => $f) $list[] = $id . ' — «' . $f['name'] . '», ' . $f['meta']['pages'] . ' стр.';
+        $fileProp = ['type' => 'integer', 'description' => 'file_id из карточки файла. Файлы: ' . implode('; ', $list)];
+
+        return [[
+            'name'         => 'pdf_find',
+            'description'  => 'Найти страницы большого PDF по словам без учёта регистра: марка, позиция, «Спецификация», '
+                . '«АДН 300x600». Ищи СРАЗУ ПАЧКОЙ (queries, до 30). По каждому запросу: сколько страниц нашлось, '
+                . 'страницы с кусочком текста и сколько раз слово на странице.',
+            'input_schema' => [
+                'type'       => 'object',
+                'properties' => [
+                    'file_id' => $fileProp,
+                    'queries' => ['type' => 'array', 'items' => ['type' => 'string'], 'description' => 'Что искать'],
+                    'limit'   => ['type' => 'integer', 'description' => 'Страниц на запрос, по умолчанию 8, до 50'],
+                    'from'    => ['type' => 'integer', 'description' => 'Искать начиная со страницы'],
+                    'to'      => ['type' => 'integer', 'description' => 'и до страницы'],
+                ],
+                'required'   => ['file_id', 'queries'],
+            ],
+        ], [
+            'name'         => 'pdf_pages',
+            'description'  => 'Текст страниц большого PDF с from по to (до ~30 КБ за вызов; next_page - откуда читать дальше). '
+                . 'Строки таблиц сохранены, колонки разделены « | »; количество в спецификации иногда стоит строкой ниже - '
+                . 'если не уверен, сверь с картинкой листа (pdf_page_image).',
+            'input_schema' => [
+                'type'       => 'object',
+                'properties' => [
+                    'file_id' => $fileProp,
+                    'from'    => ['type' => 'integer', 'description' => 'Первая страница'],
+                    'to'      => ['type' => 'integer', 'description' => 'Последняя страница (по умолчанию = from)'],
+                ],
+                'required'   => ['file_id', 'from'],
+            ],
+        ], [
+            'name'         => 'pdf_page_image',
+            'description'  => 'Посмотреть страницу PDF картинкой (длинная сторона ~1568 px). Большой чертёж целиком '
+                . 'мелкий - смотри сначала весь лист, потом нужное место через region: доли листа {x, y, w, h} от 0 до 1 '
+                . '(например {"x":0.5,"y":0,"w":0.25,"h":0.3} - верхняя часть третьей четверти). Чем меньше кусок, '
+                . 'тем крупнее. Картинки дорогие: смотри, когда текста страницы не хватает.',
+            'input_schema' => [
+                'type'       => 'object',
+                'properties' => [
+                    'file_id' => $fileProp,
+                    'page'    => ['type' => 'integer', 'description' => 'Страница'],
+                    'region'  => ['type' => 'object', 'description' => 'Часть листа {x, y, w, h} в долях от 0 до 1'],
+                ],
+                'required'   => ['file_id', 'page'],
+            ],
+        ]];
+    }
+
+    protected function pdfTool($name, array $input)
+    {
+        $id = isset($input['file_id']) ? (int)$input['file_id'] : 0;
+        if (!isset($this->pdfFiles[$id])) {
+            return ['error' => 'Читать можно только большие PDF этого чата: ' . implode(', ', array_keys($this->pdfFiles)) . '.'];
+        }
+        $f = $this->pdfFiles[$id];
+        $pages = (int)$f['meta']['pages'];
+
+        if ($name === 'pdf_find') {
+            $q = isset($input['queries']) ? (array)$input['queries'] : [];
+            if (!empty($input['query'])) $q[] = (string)$input['query'];
+            if (!$q) return ['error' => 'Не заданы queries.'];
+            $limit = isset($input['limit']) ? max(1, min(50, (int)$input['limit'])) : 8;
+            // Пачка из 30 запросов легко перерастает потолок ответа (capResult) -
+            // тогда меньше страниц на запрос, а не «ответ слишком большой».
+            do {
+                $out = ['file' => $f['name'], 'pages' => $pages, 'results' => $this->pdf()->find($f['path'], $q, $limit,
+                    isset($input['from']) ? (int)$input['from'] : 1, isset($input['to']) ? (int)$input['to'] : 0)];
+                $fits = strlen(json_encode($out, JSON_UNESCAPED_UNICODE)) <= 36000;
+                if (!$fits) { $limit = (int)floor($limit / 2); $out['note'] = 'страниц на запрос показано до ' . $limit; }
+            } while (!$fits && $limit >= 1);
+            return $out;
+        }
+
+        if ($name === 'pdf_pages') {
+            $from = isset($input['from']) ? (int)$input['from'] : 1;
+            if ($from < 1 || $from > $pages) return ['error' => 'В файле страницы 1–' . $pages . '.'];
+            $out = $this->pdf()->pages($f['path'], $from, isset($input['to']) ? (int)$input['to'] : $from);
+            $out['file'] = $f['name'];
+            return $out;
+        }
+
+        // pdf_page_image
+        $page = isset($input['page']) ? (int)$input['page'] : 0;
+        if ($page < 1 || $page > $pages) return ['error' => 'В файле страницы 1–' . $pages . '.'];
+        $region = isset($input['region']) && is_array($input['region']) ? $input['region'] : [];
+        $png = $this->pdf()->render($f['path'], $page, $f['meta'], $region, self::TOOL_IMAGE_SIDE, $error);
+        if ($png === null) return ['error' => 'Не удалось нарисовать страницу: ' . $error];
+        $p = $f['meta']['list'][$page];
+        return [
+            'file'      => $f['name'],
+            'page'      => $page,
+            'format'    => $p['f'],
+            'region'    => $region ?: 'весь лист',
+            'ai_images' => [['name' => 'стр. ' . $page . ($region ? ' (часть)' : ''), 'mime' => 'image/png', 'data' => base64_encode($png)]],
+        ];
     }
 
     /** Кусок обрезанного вложения или поиск по нему. */
@@ -1392,6 +1550,11 @@ class gtsAI
 
             case 'read_prompt':
                 return $this->readPrompt($input);
+
+            case 'pdf_find':
+            case 'pdf_pages':
+            case 'pdf_page_image':
+                return $this->pdfTool($name, $input);
 
             case 'read_attachment':
                 return $this->readAttachment($input);
@@ -2493,9 +2656,25 @@ class gtsAI
         }
 
         $file  = $_FILES['file'];
-        $limit = 8 * 1024 * 1024;
+        $uploaded = true;
+        // Предел - настройка gtsai_upload_max_mb (100). Большой файл модели
+        // целиком не уходит: PDF читается инструментами, таблица - кусками.
+        $maxMb = max(1, (int)$this->modx->getOption('gtsai_upload_max_mb', null, 100));
+        $limit = $maxMb * 1048576;
+
+        // Загрузка частями: виджет режет файл больше 900 КБ на куски. Так
+        // проект на 50 МБ проходит без правки upload_max_filesize / post_max_size
+        // PHP и client_max_body_size nginx (по умолчанию 2 МБ / 8 МБ / 1 МБ).
+        if (isset($request['chunk_total'])) {
+            $part = $this->uploadChunk($request, $file, $limit);
+            if (isset($part['success'])) return $part;   // ещё не всё или ошибка
+            $file = $part;
+            $uploaded = false;
+        }
+
         if ($file['size'] > $limit) {
-            return $this->error('Файл больше 8 МБ — столько в запрос к модели не поместится.');
+            if (!$uploaded) @unlink($file['tmp_name']);
+            return $this->error('Файл больше ' . $maxMb . ' МБ (настройка gtsai_upload_max_mb).');
         }
 
         $mime = function_exists('mime_content_type') ? mime_content_type($file['tmp_name']) : $file['type'];
@@ -2534,7 +2713,11 @@ class gtsAI
         if ($name === '') $name = 'снимок.' . $ext;
 
         $stored = date('Ymd_His') . '_' . substr(md5(uniqid('', true)), 0, 10) . '.' . $ext;
-        if (!move_uploaded_file($file['tmp_name'], $this->filesPath() . $stored)) {
+        $moved = $uploaded
+            ? move_uploaded_file($file['tmp_name'], $this->filesPath() . $stored)
+            : @rename($file['tmp_name'], $this->filesPath() . $stored);
+        if (!$moved) {
+            if (!$uploaded) @unlink($file['tmp_name']);
             return $this->error('Не удалось сохранить файл.');
         }
 
@@ -2552,12 +2735,64 @@ class gtsAI
             return $this->error('Не удалось записать файл в историю.');
         }
 
-        return $this->success('', ['data' => [
+        $data = [
             'id'   => (int)$obj->id,
             'name' => $name,
             'mime' => $mime,
             'size' => (int)$file['size'],
-        ]]);
+        ];
+        // PDF разбираем сразу: человек видит число страниц, а первое сообщение
+        // не ждёт разбора проекта на сотни листов.
+        if ($mime === 'application/pdf' && $this->pdf()->available()) {
+            $meta = $this->pdf()->index($this->filesPath() . $stored, $error);
+            if ($meta) $data['pages'] = (int)$meta['pages'];
+        }
+        return $this->success('', ['data' => $data]);
+    }
+
+    /**
+     * Кусок загрузки частями. Куски идут по порядку (chunk_index с 0) и
+     * дописываются в файл во временной папке; на последнем возвращается
+     * собранный файл [tmp_name, name, size], иначе - ответ для виджета.
+     */
+    protected function uploadChunk(array $request, array $file, $limit)
+    {
+        $id = isset($request['upload_id']) ? preg_replace('~[^a-zA-Z0-9]~', '', (string)$request['upload_id']) : '';
+        $index = (int)($request['chunk_index'] ?? -1);
+        $total = (int)($request['chunk_total'] ?? 0);
+        $size = (int)($request['file_size'] ?? 0);
+        if (strlen($id) < 8 || $total < 1 || $index < 0 || $index >= $total) return $this->error('Неверный кусок загрузки.');
+        if ($size > $limit) return $this->error('Файл больше ' . round($limit / 1048576) . ' МБ (настройка gtsai_upload_max_mb).');
+
+        $dir = $this->cachePath('uploads');
+        // Брошенные загрузки (закрыли вкладку на середине) - старше суток - убираем.
+        foreach ((array)@glob($dir . '*.part') as $old) {
+            if (@filemtime($old) < time() - 86400) @unlink($old);
+        }
+        // Файл куска привязан к пользователю: чужой upload_id не допишется.
+        $part = $dir . (int)$this->modx->user->id . '_' . $id . '.part';
+        $have = is_file($part) ? (int)filesize($part) : 0;
+        if ($index === 0 && $have) { @unlink($part); $have = 0; }
+        if ($index > 0 && !$have) return $this->error('Загрузка прервалась, начните заново.');
+
+        $in = @fopen($file['tmp_name'], 'rb');
+        $out = @fopen($part, 'ab');
+        if (!$in || !$out) return $this->error('Не удалось записать кусок файла.');
+        stream_copy_to_stream($in, $out);
+        fclose($in);
+        fclose($out);
+        clearstatcache(true, $part);
+        if (filesize($part) > $limit) { @unlink($part); return $this->error('Файл больше допустимого.'); }
+
+        if ($index < $total - 1) {
+            return $this->success('', ['data' => ['chunk' => $index, 'received' => (int)filesize($part)]]);
+        }
+        if ($size && filesize($part) !== $size) {
+            @unlink($part);
+            return $this->error('Файл пришёл не целиком (' . filesize($part) . ' из ' . $size . ' байт), загрузите ещё раз.');
+        }
+        $name = isset($request['file_name']) ? (string)$request['file_name'] : (string)$file['name'];
+        return ['tmp_name' => $part, 'name' => $name, 'size' => (int)filesize($part), 'type' => 'application/octet-stream'];
     }
 
     /**
@@ -2609,10 +2844,22 @@ class gtsAI
                 continue;
             }
 
+            // PDF: маленький уходит модели целиком (она видит и текст, и
+            // картинки), большой - карточкой с оглавлением, а читается
+            // инструментами pdf_*. Иначе проект на 800 листов ехал бы в каждом
+            // сообщении (и в API не влез бы: там предел 32 МБ и 100 страниц).
+            if ($mime === 'application/pdf') {
+                $pdfBlock = $this->pdfBlock((int)$id, $name, $full);
+                if ($pdfBlock !== null) {
+                    $blocks[] = $pdfBlock;
+                    continue;
+                }
+            }
             if ($mime === 'application/pdf' && strtolower($this->conn['protocol']) === 'openai') {
                 $blocks[] = [
                     'type' => 'text',
-                    'text' => 'Содержимое PDF «' . $name . '» недоступно через это подключение.',
+                    'text' => 'Содержимое PDF «' . $name . '» недоступно через это подключение: на сервере нет poppler '
+                        . '(см. docs/ustanovka-pdf.md пакета gtsAI).',
                 ];
                 continue;
             }

@@ -44,6 +44,38 @@ export default {
         area: 'gtsai_main',
     },
 
+    // Предел загружаемого файла, МБ. Виджет шлёт большие файлы кусками по
+    // 900 КБ, поэтому лимиты PHP и nginx его не касаются (docs/ustanovka-pdf.md).
+    'upload_max_mb': {
+        xtype: 'numberfield',
+        value: '100',
+        area: 'gtsai_main',
+    },
+
+    // --- PDF и картинки (docs/ustanovka-pdf.md) -------------------------
+    //
+    // Папка с программами poppler (pdfinfo, pdftotext, pdftoppm). Пусто —
+    // ищутся в PATH (Linux: apt install poppler-utils). На Windows — путь к
+    // Library/bin распакованной сборки, например C:/poppler/Library/bin.
+    'poppler_path': {
+        xtype: 'textfield',
+        value: '',
+        area: 'gtsai_pdf',
+    },
+    // PDF до стольких страниц (и до 5 МБ) уходит модели целиком — она видит и
+    // картинки страниц. Больше — карточкой с оглавлением и инструментами pdf_*.
+    'pdf_native_pages': {
+        xtype: 'numberfield',
+        value: '20',
+        area: 'gtsai_pdf',
+    },
+    // rsvg-convert для эскизов SVG → PNG. Пусто или 'rsvg-convert' — из PATH.
+    'rsvg_path': {
+        xtype: 'textfield',
+        value: 'rsvg-convert',
+        area: 'gtsai_pdf',
+    },
+
     // --- Доступ к базе только на чтение ---------------------------------
     //
     // ⚠️ Это ОТДЕЛЬНЫЙ пользователь MySQL с правом SELECT, а НЕ коннект MODX.
