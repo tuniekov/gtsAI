@@ -965,7 +965,7 @@ class gtsAI
                 $im->setResolution(300, 300);
                 $im->readImageBlob(strpos($svg, '<?xml') === 0 ? $svg : '<?xml version="1.0" encoding="UTF-8"?>' . $svg);
                 $im->setImageFormat('png');
-                if ($im->getImageWidth() > 1200) $im->resizeImage(1200, 0, Imagick::FILTER_LANCZOS, 1);
+                $im->resizeImage(1200, self::TOOL_IMAGE_SIDE, Imagick::FILTER_LANCZOS, 1, true);
                 $png = $im->getImageBlob();
                 $im->clear();
                 if ($png !== '') return $png;
@@ -1540,7 +1540,8 @@ class gtsAI
                 return $this->bridge->read($table, $request, $scope, $fields, $readAction);
 
             case 'run_action':
-                return $this->capResult($this->runAction($input, $scope));
+                // Общий capResult применяется после извлечения ai_images.
+                return $this->runAction($input, $scope);
 
             case 'save_file':
                 return $this->saveFile($input);

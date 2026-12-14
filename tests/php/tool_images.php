@@ -32,11 +32,11 @@ function check($name, $ok, $extra = '')
     echo ($ok ? 'OK   ' : 'FAIL ') . $name . ($extra !== '' ? '  [' . $extra . ']' : '') . "\n";
     if (!$ok) $fail++;
 }
-function png($w, $h)
+function png($w, $h, $compression = -1)
 {
     $im = imagecreatetruecolor($w, $h);
     imagefill($im, 0, 0, imagecolorallocate($im, 200, 30, 30));
-    ob_start(); imagepng($im); imagedestroy($im);
+    ob_start(); imagepng($im, null, $compression); imagedestroy($im);
     return ob_get_clean();
 }
 
@@ -46,6 +46,17 @@ require_once $src . 'classes/providers/anthropic.class.php';
 require_once $src . 'classes/providers/openai.class.php';
 
 // --- data + mime ---------------------------------------------------------
+$probe = new class($modx, ['classesPath' => $src . 'classes/']) extends gtsAITest {
+    protected function needBridge($rollback = false) {}
+    protected function runAction(array $input, array $scope = []) { return $input; }
+};
+$large = base64_encode(png(128, 128, 0));
+$r = $probe->call('runTool', 'run_action', ['product_id' => 929, 'ai_images' => [['mime' => 'image/png', 'data' => $large]]], []);
+$b = $probe->pull($r);
+check('run_action: PNG больше 40 КБ проходит отдельно от текста', strlen($large) > 40000
+    && ($b[1]['type'] ?? '') === 'image' && $probe->call('capResult', $r) === ['product_id' => 929]);
+check('лимит текста сохранён', isset($probe->call('capResult', ['text' => $large])['error']));
+
 $r = ['product_id' => 1, 'ai_images' => [['name' => 'чертёж', 'mime' => 'image/png', 'data' => base64_encode(png(40, 30))]]];
 $b = $g->pull($r);
 check('картинка → блок image, перед ней подпись', count($b) === 2 && $b[0]['text'] === 'Картинка: чертёж'
