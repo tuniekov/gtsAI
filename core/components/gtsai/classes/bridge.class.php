@@ -29,6 +29,36 @@ class gtsAIBridge
      */
     protected $mode = [];
 
+    private $serviceActions = [];
+
+    // Скрытые действия не всегда возвращаются в options. Берём правила сервера,
+    // а права текущего пользователя при вызове повторно проверяет gtsAPI.
+    public function services($table)
+    {
+        if (isset($this->serviceActions[$table])) return $this->serviceActions[$table];
+        $obj = $this->modx->getObject('gtsAPITable', ['table'=>$table, 'active'=>1, 'ai'=>1]);
+        if (!$obj) return [];
+        $p = json_decode($obj->get('properties'), true);
+        $out = [];
+        foreach (['actions', 'hide_actions'] as $key) {
+            foreach (($p[$key] ?? []) as $name => $cfg) {
+                $action = $cfg['action'] ?? $name;
+                if (!empty($cfg['ai']) && strpos($action, '/') !== false) $out[$action] = $cfg;
+            }
+        }
+        return $this->serviceActions[$table] = $out;
+    }
+
+    public function readAction($table, $action, array $params, array $scope)
+    {
+        $cfg = $this->services($table)[$action] ?? [];
+        if (empty($cfg['ai_read'])) return ['success'=>false, 'message'=>'run_action только для чтения. Для записи используй write_rows.'];
+        if (!empty($cfg['ai_scope']) && empty($scope[$cfg['ai_scope']])) {
+            return ['success'=>false, 'message'=>'Открой нужную страницу для работы с её данными.'];
+        }
+        return $this->call($table, $action, $scope + $params);
+    }
+
     public function __construct(modX &$modx, array $mode = [])
     {
         $this->modx = &$modx;
@@ -124,6 +154,9 @@ class gtsAIBridge
             if (!is_array($cfg)) continue;
             $actions[$name] = !empty($cfg['ai']);
         }
+        foreach ($this->services($table) as $name => $cfg) {
+            if (empty($cfg['ai_undo'])) $actions[$name] = true;
+        }
 
         return [
             'success'  => true,
@@ -160,7 +193,11 @@ class gtsAIBridge
         $request['setTotal'] = 1;
 
         $filters = isset($request['filters']) && is_array($request['filters']) ? $request['filters'] : [];
-        $request['filters'] = array_merge($filters, $this->scopeFor($table, $scope));
+        // Триггеры доступа читают filters[field].value до разбора фильтров gtsAPI.
+        foreach ($this->scopeFor($table, $scope) as $key => $value) {
+            $filters[$key] = ['value' => $value, 'matchMode' => 'equals'];
+        }
+        $request['filters'] = $filters;
 
         $resp = $this->call($table, $action, $request);
         if (!$resp['success']) return $resp;
@@ -201,15 +238,56 @@ class gtsAIBridge
     {
         $request = $row;
 
+        if (strpos($action, '/') !== false) {
+            $cfg = $this->services($table)[$action] ?? [];
+            if (!$cfg || !empty($cfg['ai_read']) || !empty($cfg['ai_undo'])) {
+                return ['success'=>false, 'message'=>'Действие недоступно для записи.'];
+            }
+            if (!empty($cfg['ai_scope']) && empty($scope[$cfg['ai_scope']])) {
+                return ['success'=>false, 'message'=>'Не задана область записи.'];
+            }
+            return $this->call($table, $action, ['batch_id'=>$batchId] + $scope + $row);
+        }
+
         // ⚠️ Область работы уходит ФИЛЬТРАМИ, а не обычным полем.
         // Так её передаёт интерфейс, и из фильтров gtsAPI берёт значения по
         // умолчанию при создании (addDefaultFields). Полем она отсеивалась
         // защитой от массового присвоения: строка создавалась с raschet_id = 0,
         // и пересчёт падал с «Не найден расчет 0».
-        $scopeFields = $this->scopeFor($table, $scope);
+        $tree = [];
+        $scopeFields = $this->scopeFor($table, $scope, $tree);
+        if (!empty($tree['aiChildInsertScope']) && $action === 'update' && array_key_exists($tree['parentIdField'], $request)) {
+            return ['success' => false, 'message' => 'При правке не передавай поле родителя.'];
+        }
+        if (!empty($tree['aiChildInsertScope']) && in_array($action, ['insert', 'create', 'insert_child'], true)) {
+            $field = $tree['parentIdField'];
+            $key = $tree['aiChildInsertScope'];
+            // Контекст создания задают только страница и явное поле родителя.
+            if (!empty($request['filters']) || isset($request['id'])) {
+                return ['success' => false, 'message' => "Для добавления передай поля без id и filters, родителя укажи в {$field}."];
+            }
+            $parent = array_key_exists($field, $request) ? $request[$field] : 0;
+            if ((!is_int($parent) && !is_string($parent)) || filter_var($parent, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) === false) {
+                return ['success' => false, 'message' => "Некорректный {$field}."];
+            }
+            if ($action === 'insert_child' || ($parent && $action !== 'insert')) {
+                return ['success' => false, 'message' => "Для дочерней строки используй insert с {$field}."];
+            }
+            if ($parent) {
+                // Проверяем при применении: за время подтверждения родителя могли удалить.
+                $snap = !empty($scopeFields[$key]) ? $this->rowSnapshot($table, $parent, [$key], $scope) : null;
+                if (!$snap || (int)($snap[$key] ?? 0) !== (int)$scopeFields[$key]) {
+                    return ['success' => false, 'message' => 'Родительская строка недоступна в текущей области.'];
+                }
+                $request[$field] = (int)$parent;
+            }
+        }
         if ($scopeFields) {
             $filters = isset($request['filters']) && is_array($request['filters']) ? $request['filters'] : [];
-            $request['filters'] = array_merge($filters, $scopeFields);
+            foreach ($scopeFields as $key => $value) {
+                $filters[$key] = ['value' => $value, 'matchMode' => 'equals'];
+            }
+            $request['filters'] = $filters;
         }
 
         $request['batch_id'] = $batchId;
@@ -225,9 +303,10 @@ class gtsAIBridge
      */
     public function rowSnapshot($table, $id, array $fields = [], array $scope = [])
     {
-        $resp = $this->read($table, ['filters' => ['id' => (int)$id], 'limit' => 1], $scope, $fields);
-        if (!$resp['success']) return null;
-        return isset($resp['rows'][0]) ? (array)$resp['rows'][0] : null;
+        // Только ids снимает фильтр корня table_tree; область страницы остаётся.
+        $resp = $this->read($table, ['ids' => [(int)$id], 'limit' => 1], $scope, $fields);
+        if (!$resp['success'] || (int)($resp['rows'][0]['id'] ?? 0) !== (int)$id) return null;
+        return (array)$resp['rows'][0];
     }
 
     /**
@@ -254,6 +333,18 @@ class gtsAIBridge
         return $this->call($table, 'restore_version', ['version_id' => (int)$versionId]);
     }
 
+    public function undoService(array $log)
+    {
+        if (!empty($this->mode['rollback'])) {
+            foreach ($this->services($log['log_table']) as $action => $cfg) {
+                if (!empty($cfg['ai_undo']) && $cfg['ai_undo'] === $log['log_action']) {
+                    return $this->call($log['log_table'], $action, ['version_id'=>(int)$log['id']]);
+                }
+            }
+        }
+        return ['success'=>false, 'message'=>'Для этой операции не настроена отмена.'];
+    }
+
     /**
      * Удалить строку, которую ИИ только что создал.
      *
@@ -272,12 +363,17 @@ class gtsAIBridge
      * иначе фильтр по чужому полю уронил бы запрос. Модель эти значения не
      * передаёт и перебить не может: они приходят из GET страницы.
      */
-    protected function scopeFor($table, array $scope)
+    protected function scopeFor($table, array $scope, &$tree = null)
     {
-        if (!$scope) return [];
+        if (!$scope && $tree === null) return [];
 
         $obj = $this->modx->getObject('gtsAPITable', ['table' => $table, 'active' => 1]);
         if (!$obj) return [];
+        if ($tree !== null) {
+            $properties = json_decode($obj->get('properties'), true);
+            $tree = $properties['table_tree'] ?? [];
+        }
+        if (!$scope) return [];
         $class = $obj->get('class') ? $obj->get('class') : $obj->get('table');
 
         $fields = $this->modx->getFields($class);

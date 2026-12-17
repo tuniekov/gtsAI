@@ -783,7 +783,7 @@ class gtsAI
         return [[
             'name'         => 'run_action',
             'description'  =>
-                'Вызвать действие таблицы (то же, что делает интерфейс: table + action).' . "\n" .
+                'Вызвать читающее действие таблицы. Для записи только write_rows.' . "\n" .
                 'Какие действия есть у таблицы и что они принимают - смотри в table_config, раздел actions.' . "\n" .
                 'Пример: table=gsProduct, action=gtsshop/product_params, params={"product_ids":[629,1107]} - вернёт параметры изделий со списками допустимых значений одним запросом, вместо обхода справочников по одному.',
             'input_schema' => [
@@ -809,10 +809,7 @@ class gtsAI
         if ($deny !== '') return ['error' => $deny];
 
         $params = isset($input['params']) && is_array($input['params']) ? $input['params'] : [];
-        // Область работы задаёт сервер - так же, как в чтении и записи.
-        foreach ($scope as $k => $v) $params[$k] = $v;
-
-        $resp = $this->needBridge()->call($table, $action, $params);
+        $resp = $this->needBridge()->readAction($table, $action, $params, $scope);
         if (empty($resp['success'])) {
             return ['error' => isset($resp['message']) && $resp['message'] !== ''
                 ? $resp['message'] : 'Действие не выполнено.'];
@@ -853,7 +850,7 @@ class gtsAI
         if ($table === '' || $action === '') return '';
         if ($this->tableAllowed($table) !== '') return '';
 
-        $resp = $this->needBridge()->call($table, $action, $scope);
+        $resp = $this->needBridge()->readAction($table, $action, [], $scope);
         if (empty($resp['success'])) {
             $this->modx->log(modX::LOG_LEVEL_ERROR, '[gtsAI] действие контекста ' . $spec . ': '
                 . (isset($resp['message']) ? $resp['message'] : 'без ответа'));
@@ -1603,6 +1600,18 @@ class gtsAI
         }
         $deny = $this->tableAllowed($table, true);
         if ($deny !== '') return ['error' => $deny];
+        $service = [];
+        if (strpos($action, '/') !== false) {
+            $service = $this->bridge->services($table)[$action] ?? [];
+            if (!$service || !empty($service['ai_read']) || !empty($service['ai_undo'])) {
+                return ['error'=>'Это действие не предназначено для записи.'];
+            }
+            if (!empty($service['ai_scope']) && empty($scope[$service['ai_scope']])) {
+                return ['error'=>'Для записи открой нужную страницу.'];
+            }
+        } elseif (!in_array($action, ['update','create','insert'], true)) {
+            return ['error'=>'Нужно действие записи из table_config.'];
+        }
         if (count($rows) > 100) {
             return ['error' => 'Больше 100 строк за раз нельзя. Раздели на части.'];
         }
@@ -1619,7 +1628,38 @@ class gtsAI
         // Дифф для правки: показать человеку, что меняется. Для создания
         // показывать «было» нечего — показываем сами поля.
         $diff = [];
-        foreach ($clean as $row) {
+        $snapshots = [];
+        foreach ($clean as $index => $row) {
+            if (!empty($service['ai_snapshot'])) {
+                $spec = $service['ai_snapshot'];
+                $owner = $row[$spec['owner']] ?? null;
+                $kind = $row['kind'] ?? null;
+                if (!is_string($kind) || empty($spec['lists'][$kind]) || !is_numeric($owner) || (int)$owner < 1) {
+                    return ['error'=>'Нужны тип позиции и ID строки-владельца.'];
+                }
+                if (!isset($snapshots[$owner])) {
+                    $resp = $this->bridge->readAction($table, $spec['action'], [$spec['owner']=>$owner], $scope);
+                    if (empty($resp['success'])) return ['error'=>$resp['message'] ?? 'Строка недоступна.'];
+                    $snapshots[$owner] = $resp['data'];
+                }
+                $snapshot = $snapshots[$owner];
+                if (!empty($snapshot['block'])) return ['error'=>'Запись заблокирована.'];
+                unset($row['expected_item']);
+                $clean[$index] = $row;
+                $was = [];
+                if (array_key_exists('item_id', $row)) {
+                    foreach (($snapshot[$spec['lists'][$kind]] ?? []) as $item) {
+                        if (isset($item['id']) && is_scalar($row['item_id']) && (string)$item['id'] === (string)$row['item_id']) {
+                            $clean[$index]['expected_item'] = $item;
+                            $was = array_intersect_key($item, $row);
+                            break;
+                        }
+                    }
+                    if (!isset($clean[$index]['expected_item'])) return ['error'=>'Позиция не найдена. Перечитай состав строки.'];
+                }
+                $diff[] = ['id'=>$owner, 'was'=>$was, 'will'=>$row];
+                continue;
+            }
             if ($action === 'update') {
                 $id = isset($row['id']) ? (int)$row['id'] : 0;
                 if (!$id) return ['error' => 'Для update в каждой строке нужен id.'];
@@ -1636,7 +1676,7 @@ class gtsAI
             }
         }
 
-        if ($this->askConfirm) {
+        if ($this->askConfirm || !empty($service['ai_confirm'])) {
             $pendingId = $this->savePending($table, $action, $clean, $reason, $diff, $scope);
             if (!$pendingId) {
                 return ['error' => 'Не удалось сохранить правку на подтверждение: нужна включённая история чата.'];
@@ -1696,11 +1736,13 @@ class gtsAI
 
         // Часть строк не прошла — не оставляем половину применённой.
         if ($errors && $ok) {
-            $this->rollbackBatch($batchId, $table);
+            $undo = $this->rollbackBatch($batchId, $table);
+            $complete = !$undo['failed'] && $undo['restored'] === count($ok);
             return [
                 'success'     => false,
-                'rolled_back' => true,
-                'message'     => 'Часть строк не прошла, поэтому пакет откатан целиком.',
+                'rolled_back' => $complete,
+                'rollback'    => $undo,
+                'message'     => $complete ? 'Часть строк не прошла, поэтому пакет откатан целиком.' : 'Откат неполный. Проверь уже записанные строки.',
                 'errors'      => $errors,
             ];
         }
@@ -1750,6 +1792,15 @@ class gtsAI
                 continue;
             }
 
+            if ($log['log_action'] !== 'update') {
+                $resp = $this->bridge->undoService($log);
+                if (!empty($resp['success'])) $done++;
+                else {
+                    $failed++;
+                    $problems[] = ['id'=>(int)$log['object_id'], 'message'=>$resp['message'] ?? 'Откат не выполнен'];
+                }
+                continue;
+            }
             $resp = $this->bridge->restoreVersion($log['log_table'], $log['id']);
             if (empty($resp['success'])) {
                 $failed++;
@@ -2912,6 +2963,8 @@ class gtsAI
             return $this->error('Правка повреждена.');
         }
 
+        $deny = $this->tableAllowed($data['table'], true);
+        if ($deny !== '') return $this->error($deny);
         $this->chat = $chat;
         $this->needBridge();
         // Область берём из заявки, а запрос — только как запасной путь.
